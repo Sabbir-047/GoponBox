@@ -96,8 +96,8 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 | :---: | :--- | :---: | :--- |
 | **Layer 0** | Environment & Bash Setup | `[x] Completed & Merged` | [`docs/LAYER_0.md`](docs/LAYER_0.md) |
 | **Layer 1** | Gradle & OS Security Skeleton | `[x] Completed & Merged` | [`docs/LAYER_1.md`](docs/LAYER_1.md) |
-| **Layer 2** | Room Metadata DB | `[x] Completed` *(on `layer-2/room-metadata-db`)* | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
-| **Layer 3** | Keystore & AES-256-GCM Engine | `[ ] Upcoming` | `docs/LAYER_3.md` *(planned)* |
+| **Layer 2** | Room Metadata DB | `[x] Completed & Merged` | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
+| **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed` *(on `layer-3/keystore-aes-gcm`)* | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
 | **Layer 4** | SAF, Private Storage & Biometric Gate | `[ ] Upcoming` | `docs/LAYER_4.md` *(planned)* |
 | **Layer 5** | MVVM & Jetpack Compose UI | `[ ] Upcoming` | `docs/LAYER_5.md` *(planned)* |
 
