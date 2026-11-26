@@ -1,0 +1,33 @@
+package com.cactus.goponbox.ui
+
+import android.net.Uri
+import com.cactus.goponbox.data.db.VaultFileEntity
+
+/**
+ * Immutable UI state for the গোপনবক্স (GoponBox) vault screen.
+ */
+data class VaultUiState(
+    val isUnlocked: Boolean = false,
+    val files: List<VaultFileEntity> = emptyList(),
+    val searchQuery: String = "",
+    val isImporting: Boolean = false,
+    val activeFileId: String? = null,
+    val errorMessage: String? = null,
+    val statusMessage: String? = null,
+    val pendingViewUri: Uri? = null,
+    val pendingViewMimeType: String? = null
+) {
+    /**
+     * Returns [files] filtered case-insensitively by [searchQuery] across name and MIME type.
+     */
+    val filteredFiles: List<VaultFileEntity>
+        get() {
+            val trimmed = searchQuery.trim()
+            if (trimmed.isEmpty()) return files
+            return files.filter { file ->
+                file.originalName.contains(trimmed, ignoreCase = true) ||
+                    file.mimeType.contains(trimmed, ignoreCase = true)
+            }
+        }
+}
+

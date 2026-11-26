@@ -98,8 +98,8 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 | **Layer 1** | Gradle & OS Security Skeleton | `[x] Completed & Merged` | [`docs/LAYER_1.md`](docs/LAYER_1.md) |
 | **Layer 2** | Room Metadata DB | `[x] Completed & Merged` | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
 | **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed & Merged` | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
-| **Layer 4** | SAF, Private Storage & Biometric Gate | `[x] Completed` *(on `layer-4/saf-storage-biometric`)* | [`docs/LAYER_4.md`](docs/LAYER_4.md) |
-| **Layer 5** | MVVM & Jetpack Compose UI | `[ ] Upcoming` | `docs/LAYER_5.md` *(planned)* |
+| **Layer 4** | SAF, Private Storage & Biometric Gate | `[x] Completed & Merged` | [`docs/LAYER_4.md`](docs/LAYER_4.md) |
+| **Layer 5** | MVVM & Jetpack Compose UI | `[x] Completed` *(on `layer-5/mvvm-compose-ui`)* | [`docs/LAYER_5.md`](docs/LAYER_5.md) |
 
 > **Planning & Tracking:** See [`PLAN.md`](PLAN.md) for the master architectural specification and [`PROGRESS.md`](PROGRESS.md) for the live milestone log.
 

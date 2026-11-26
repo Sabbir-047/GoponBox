@@ -1,50 +1,46 @@
 package com.cactus.goponbox
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
-
-private val VaultDarkColorScheme = darkColorScheme(
-    primary = Color(0xFF4ADE80),
-    onPrimary = Color(0xFF052E16),
-    background = Color(0xFF0B0F14),
-    onBackground = Color(0xFFE5E7EB),
-    surface = Color(0xFF111827),
-    onSurface = Color(0xFFE5E7EB),
-    surfaceVariant = Color(0xFF1F2937),
-    onSurfaceVariant = Color(0xFF9CA3AF)
-)
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.fragment.app.FragmentActivity
+import com.cactus.goponbox.data.db.VaultDatabase
+import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.ui.GoponBoxTheme
+import com.cactus.goponbox.ui.VaultRootScreen
+import com.cactus.goponbox.ui.VaultViewModel
 
 /**
  * Primary entry activity for গোপনবক্স (GoponBox).
  *
- * Enforces [WindowManager.LayoutParams.FLAG_SECURE] at the OS window surface level
- * to block screenshots, screen recording, and recent-apps task snapshots.
+ * Extends [FragmentActivity] for AndroidX BiometricPrompt compatibility, enforces
+ * [WindowManager.LayoutParams.FLAG_SECURE] on the window surface, and wipes ephemeral
+ * `decrypted_temp` previews when the activity stops.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+
+    private var launchingExternalViewer: Boolean = false
+
+    private val vaultRepository: VaultRepository by lazy {
+        val database = VaultDatabase.getInstance(applicationContext)
+        VaultRepository(
+            context = applicationContext,
+            vaultDao = database.vaultDao()
+        )
+    }
+
+    private val viewModel: VaultViewModel by viewModels {
+        VaultViewModel.provideFactory(vaultRepository)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,55 +52,59 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            MaterialTheme(colorScheme = VaultDarkColorScheme) {
-                SecuritySkeletonScreen()
+            GoponBoxTheme {
+                val uiState by viewModel.uiState.collectAsState()
+
+                val openDocumentLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { selectedUri ->
+                    if (selectedUri != null) {
+                        viewModel.importDocument(selectedUri)
+                    }
+                }
+
+                LaunchedEffect(uiState.pendingViewUri) {
+                    val uri = uiState.pendingViewUri ?: return@LaunchedEffect
+                    val mimeType = uiState.pendingViewMimeType ?: "*/*"
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    try {
+                        launchingExternalViewer = true
+                        startActivity(viewIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        launchingExternalViewer = false
+                        viewModel.reportViewerError(
+                            "No installed app can open documents of type $mimeType."
+                        )
+                    } finally {
+                        viewModel.consumePendingViewIntent()
+                    }
+                }
+
+                VaultRootScreen(
+                    uiState = uiState,
+                    onUnlockClick = { viewModel.authenticate(this@MainActivity) },
+                    onLockClick = { viewModel.lockVault() },
+                    onSearchQueryChange = viewModel::updateSearchQuery,
+                    onImportClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
+                    onOpenDocument = viewModel::requestOpenDocument,
+                    onDeleteDocument = viewModel::deleteDocument,
+                    onClearMessages = viewModel::clearMessages
+                )
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            if (launchingExternalViewer) {
+                launchingExternalViewer = false
+            } else {
+                viewModel.lockVault()
             }
         }
     }
 }
-
-@Composable
-private fun SecuritySkeletonScreen() {
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Shield,
-                contentDescription = "GoponBox Security Shield",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(64.dp)
-            )
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(
-                text = "গোপনবক্স",
-                style = MaterialTheme.typography.headlineLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Layer 1: OS Security Skeleton Ready",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "FLAG_SECURE active • Backup disabled • Scoped FileProvider configured",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
