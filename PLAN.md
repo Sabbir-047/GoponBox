@@ -2,9 +2,7 @@
 
 **Project:** গোপনবক্স (GoponBox) — Hardware-Backed Secure File Vault for Android  
 **Package Name:** `com.cactus.goponbox`  
-**Repository:** https://github.com/Sabbir-047/GoponBox.git  
-**Team:** Team Cactus (Section 66-B, Department of CSE, Daffodil International University)  
-**Course Context:** Operating Systems Lab Project
+**Course Context:** Solo Native Android Operating Systems Lab Project
 
 ---
 
@@ -24,7 +22,7 @@
 
 ## 2. Tech Stack & Locked Build Specifications
 
-To guarantee reproducible builds across Team Cactus workstations and VirtualBox/Linux evaluation environments, all core dependencies and SDK versions are locked:
+To guarantee reproducible builds across local workstations and VirtualBox/Linux evaluation environments, all core dependencies and SDK versions are locked:
 
 | Component                       | Locked Specification                                                                  |
 | :------------------------------ | :------------------------------------------------------------------------------------ |
@@ -133,6 +131,6 @@ To support reproducible workflows in both **VirtualBox Ubuntu** (primary OS Lab 
      - `layer-4/saf-storage-biometric`
      - `layer-5/mvvm-compose-ui`
    - **Lean Commit Cadence:** Keep commits minimal and realistic (around 2–3 meaningful commits per layer branch; never excessive micro-commits).
-   - **Manual Approval Gate:** **Never** commit, merge into `main`, or push without explicit user/team approval.
+   - **Manual Approval Gate:** **Never** commit, merge into `main`, or push without explicit user approval.
    - Review `git status` and `git diff` before staging or committing any milestone.
    - Keep `.gitignore` strict so generated Gradle caches, `build/` directories, `local.properties`, IDE metadata, and `.apk` binaries are never committed.

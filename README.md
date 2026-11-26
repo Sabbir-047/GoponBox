@@ -9,7 +9,7 @@
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack_Compose-Material_3-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/compose)
 [![Encryption](https://img.shields.io/badge/Crypto-AES--256--GCM-0F766E?style=for-the-badge&logo=letsencrypt&logoColor=white)](https://developer.android.com/privacy-and-security/cryptography)
 [![Keystore](https://img.shields.io/badge/Android_Keystore-TEE_Backed-B91C1C?style=for-the-badge&logo=arm&logoColor=white)](https://developer.android.com/privacy-and-security/keystore)
-[![OS Lab](https://img.shields.io/badge/OS_Lab-CSE_324_%7C_Team_Cactus-1F2937?style=for-the-badge)](#7-contributors--academic-context)
+[![OS Lab](https://img.shields.io/badge/OS_Lab-CSE_324-1F2937?style=for-the-badge)](#7-project--academic-context)
 
 </div>
 
@@ -120,11 +120,6 @@ bash scripts/build_and_watch.sh --watch
 
 ---
 
-## 7. Contributors & Academic Context
+## 7. Project & Academic Context
 
-Built by **Team Cactus** for the **Operating Systems Lab (`CSE 324`, Section 66-B)**, Department of Computer Science & Engineering, **Daffodil International University (DIU)**.
-
-| Contributor | Role / Focus | GitHub |
-| :--- | :--- | :--- |
-| **Sabbir Bhuiyan** | Architecture, Keystore Crypto & OS Security | [@Sabbir-047](https://github.com/Sabbir-047) |
-| **Al Sams Huzaifa** | Storage Layer, Biometric Flow & Compose UI | — |
+**গোপনবক্স (GoponBox)** is developed as a solo native Android Operating Systems Lab project (`CSE 324`), demonstrating practical Linux UID sandboxing, hardware-backed Trusted Execution Environment (TEE) cryptography, non-blocking stream I/O, and surface-level window security on Android OS.
