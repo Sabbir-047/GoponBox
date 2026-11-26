@@ -1,7 +1,12 @@
 package com.cactus.goponbox.data.repository
 
+import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.cactus.goponbox.data.db.VaultDao
@@ -19,9 +24,19 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
 /**
+ * Result of encrypting and storing an imported document, including whether the original source
+ * file was deleted automatically or requires a system confirmation prompt.
+ */
+data class ImportOutcome(
+    val document: VaultFileEntity,
+    val sourceDeleted: Boolean,
+    val pendingMediaDeleteUri: Uri? = null
+)
+
+/**
  * Coordinates zero-permission Storage Access Framework (SAF) ingestion, AES-256-GCM
  * stream encryption into app-private storage, ephemeral cache decryption via `FileProvider`,
- * and Room metadata persistence.
+ * source cleanup, decrypted restore export, and Room metadata persistence.
  */
 class VaultRepository internal constructor(
     context: Context,
@@ -48,15 +63,13 @@ class VaultRepository internal constructor(
     fun observeVaultFiles(): Flow<List<VaultFileEntity>> = vaultDao.getAllFiles()
 
     /**
-     * Streams a user-selected document from [uri] via `ContentResolver`, encrypts it into
-     * `filesDir/vault_blobs/<uuid>.dat`, and records its metadata in Room.
-     *
-     * Cleans up any partially written `.dat` file if streaming or persistence fails.
+     * Encrypts and stores [uri], verifies the `.dat` blob and Room persistence, and then
+     * attempts to delete the original source document off the main thread.
      */
-    suspend fun importFromUri(
+    suspend fun importDocument(
         uri: Uri,
         displayNameOverride: String? = null
-    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+    ): Result<ImportOutcome> = withContext(ioDispatcher) {
         var blobFile: File? = null
         try {
             val contentResolver = appContext.contentResolver
@@ -86,16 +99,31 @@ class VaultRepository internal constructor(
                 }
             }
 
+            val minEncryptedBytes = CryptoEngine.HEADER_SIZE_BYTES + GCM_TAG_LENGTH_BYTES
+            if (!targetBlob.exists() || targetBlob.length() < minEncryptedBytes) {
+                throw IllegalStateException("Encrypted vault blob verification failed.")
+            }
+
             val entity = VaultFileEntity(
                 id = id,
                 originalName = resolvedName,
                 mimeType = mimeType,
                 encryptedFileName = encryptedFileName,
                 fileSizeBytes = countingInput.bytesRead,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                sourceUri = uri.toString()
             )
             vaultDao.insertFile(entity)
-            Result.success(entity)
+
+            val sourceDeleted = tryDeleteSourceDocument(contentResolver, uri)
+            val pendingMediaDeleteUri = if (sourceDeleted) null else uri
+            Result.success(
+                ImportOutcome(
+                    document = entity,
+                    sourceDeleted = sourceDeleted,
+                    pendingMediaDeleteUri = pendingMediaDeleteUri
+                )
+            )
         } catch (t: Throwable) {
             blobFile?.let { runCatching { if (it.exists()) it.delete() } }
             if (t is CancellationException) throw t
@@ -104,7 +132,57 @@ class VaultRepository internal constructor(
     }
 
     /**
-     * Decrypts the vault item matching [fileId] into `cacheDir/decrypted_temp/<sanitized_name>`
+     * Convenience wrapper returning only the persisted [VaultFileEntity] after [importDocument].
+     */
+    suspend fun importFromUri(
+        uri: Uri,
+        displayNameOverride: String? = null
+    ): Result<VaultFileEntity> = importDocument(uri, displayNameOverride).map { it.document }
+
+    /**
+     * Decrypts [documentId] directly into [destinationUri] via `ContentResolver` without leaving
+     * plaintext files in `cacheDir`, and removes the entry from the vault once export succeeds.
+     */
+    suspend fun exportDecryptedToUri(
+        documentId: String,
+        destinationUri: Uri
+    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+        try {
+            val entity = vaultDao.getFileById(documentId)
+                ?: throw NoSuchElementException("Vault entry not found for id: $documentId")
+
+            val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+            if (!blobFile.exists()) {
+                throw FileNotFoundException("Encrypted vault blob missing: ${entity.encryptedFileName}")
+            }
+
+            val outputStream = appContext.contentResolver.openOutputStream(destinationUri)
+                ?: throw FileNotFoundException("Unable to open destination stream for URI: $destinationUri")
+
+            blobFile.inputStream().use { input ->
+                outputStream.use { output ->
+                    cryptoEngine.decryptStream(input, output)
+                }
+            }
+
+            if (blobFile.exists()) {
+                blobFile.delete()
+            }
+            val itemTempDir = File(tempDecryptedDir, entity.id)
+            if (itemTempDir.exists()) {
+                itemTempDir.deleteRecursively()
+            }
+            vaultDao.deleteFileById(entity.id)
+
+            Result.success(entity)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Decrypts the vault item matching [fileId] into `cacheDir/decrypted_temp/<id>/<sanitized_name>`
      * and returns a scoped `FileProvider` URI for ephemeral viewing.
      */
     suspend fun prepareTempDecryptedUri(fileId: String): Result<Uri> = withContext(ioDispatcher) {
@@ -214,6 +292,64 @@ class VaultRepository internal constructor(
         }
     }
 
+    /**
+     * Resolves a SAF or MediaStore [uri] into a canonical [MediaStore] content URI suitable for
+     * `MediaStore.createDeleteRequest` on Android 11+, or returns `null` if unsupported.
+     */
+    fun resolveMediaStoreUri(uri: Uri): Uri? {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return null
+        if (uri.authority == MediaStore.AUTHORITY) return uri
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolved = runCatching { MediaStore.getMediaUri(appContext, uri) }.getOrNull()
+            if (resolved != null) return resolved
+        }
+
+        val isMediaDoc = uri.authority == MEDIA_DOCUMENTS_AUTHORITY &&
+            (DocumentsContract.isDocumentUri(appContext, uri) || uri.pathSegments.firstOrNull() == "document")
+        if (isMediaDoc) {
+            val docId = runCatching {
+                if (DocumentsContract.isDocumentUri(appContext, uri)) {
+                    DocumentsContract.getDocumentId(uri)
+                } else {
+                    uri.pathSegments.getOrNull(1)
+                }
+            }.getOrNull() ?: return null
+            val parts = docId.split(":", limit = 2)
+            if (parts.size == 2) {
+                val mediaId = parts[1].toLongOrNull() ?: return null
+                val collectionUri = when (parts[0]) {
+                    "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    "video" -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                    "document" -> MediaStore.Files.getContentUri("external")
+                    else -> null
+                } ?: return null
+                return ContentUris.withAppendedId(collectionUri, mediaId)
+            }
+        }
+        return null
+    }
+
+    private fun tryDeleteSourceDocument(contentResolver: ContentResolver, uri: Uri): Boolean {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            return false
+        }
+
+        if (DocumentsContract.isDocumentUri(appContext, uri)) {
+            val safDeleted = runCatching {
+                DocumentsContract.deleteDocument(contentResolver, uri)
+            }.getOrDefault(false)
+            if (safDeleted) {
+                return true
+            }
+        }
+
+        return runCatching {
+            contentResolver.delete(uri, null, null) > 0
+        }.getOrDefault(false)
+    }
+
     private fun resolveMetadata(uri: Uri, displayNameOverride: String?): Pair<String, Long?> {
         val overrideName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() }
         var queriedName: String? = null
@@ -279,6 +415,7 @@ class VaultRepository internal constructor(
         const val VAULT_BLOBS_DIR = "vault_blobs"
         const val DECRYPTED_TEMP_DIR = "decrypted_temp"
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
+        private const val GCM_TAG_LENGTH_BYTES = 16
+        private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
     }
 }
-

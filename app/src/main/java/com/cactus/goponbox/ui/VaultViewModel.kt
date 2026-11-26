@@ -16,8 +16,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
- * MVVM ViewModel coordinating vault lock state, biometric authentication, SAF document import,
- * temp decryption for external viewing, search filtering, and secure temp cache cleanup.
+ * MVVM ViewModel coordinating vault lock state, biometric authentication, SAF document import
+ * (with best-effort source deletion), decrypted device restore export, search filtering, and
+ * secure temp cache cleanup.
  */
 class VaultViewModel(
     private val repository: VaultRepository,
@@ -78,16 +79,20 @@ class VaultViewModel(
     }
 
     /**
-     * Locks the vault immediately, clears pending viewer intents, and wipes `decrypted_temp`.
+     * Locks the vault immediately, clears pending viewer/picker intents, and wipes `decrypted_temp`.
      */
     fun lockVault() {
         _uiState.update {
             it.copy(
                 isUnlocked = false,
                 isImporting = false,
+                isRestoring = false,
                 activeFileId = null,
                 pendingViewUri = null,
-                pendingViewMimeType = null
+                pendingViewMimeType = null,
+                pendingMediaDeleteUri = null,
+                pendingMediaDeleteName = null,
+                pendingRestoreDocument = null
             )
         }
         viewModelScope.launch {
@@ -103,7 +108,8 @@ class VaultViewModel(
     }
 
     /**
-     * Imports and AES-256-GCM encrypts a user-selected SAF document [uri] when unlocked.
+     * Imports and AES-256-GCM encrypts a user-selected SAF document [uri] when unlocked,
+     * then attempts to delete the source document or queues a MediaStore confirmation request.
      */
     fun importDocument(uri: Uri) {
         if (!_uiState.value.isUnlocked) {
@@ -118,14 +124,28 @@ class VaultViewModel(
                 it.copy(isImporting = true, errorMessage = null, statusMessage = null)
             }
             try {
-                val result = repository.importFromUri(uri)
+                val result = repository.importDocument(uri)
                 result.fold(
-                    onSuccess = { entity ->
-                        _uiState.update {
-                            it.copy(
-                                isImporting = false,
-                                statusMessage = "Encrypted and stored \"${entity.originalName}\"."
-                            )
+                    onSuccess = { outcome ->
+                        val name = outcome.document.originalName
+                        if (outcome.sourceDeleted) {
+                            _uiState.update {
+                                it.copy(
+                                    isImporting = false,
+                                    pendingMediaDeleteUri = null,
+                                    pendingMediaDeleteName = null,
+                                    statusMessage = "Moved \"$name\" into vault and deleted original."
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    isImporting = false,
+                                    pendingMediaDeleteUri = outcome.pendingMediaDeleteUri,
+                                    pendingMediaDeleteName = name,
+                                    statusMessage = MANUAL_DELETE_STATUS
+                                )
+                            }
                         }
                     },
                     onFailure = { error ->
@@ -145,6 +165,130 @@ class VaultViewModel(
                     it.copy(
                         isImporting = false,
                         errorMessage = t.message ?: "Failed to import document."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Clears [VaultUiState.pendingMediaDeleteUri] and [VaultUiState.pendingMediaDeleteName].
+     */
+    fun consumePendingMediaDelete() {
+        _uiState.update {
+            it.copy(
+                pendingMediaDeleteUri = null,
+                pendingMediaDeleteName = null
+            )
+        }
+    }
+
+    /**
+     * Updates the status message after Android's `MediaStore.createDeleteRequest` dialog finishes
+     * or when automatic source deletion is unavailable.
+     */
+    fun onMediaDeleteResult(deleted: Boolean, documentName: String?) {
+        val message = if (deleted) {
+            val label = documentName?.let { "\"$it\"" } ?: "document"
+            "Moved $label into vault and deleted original."
+        } else {
+            MANUAL_DELETE_STATUS
+        }
+        _uiState.update {
+            it.copy(
+                pendingMediaDeleteUri = null,
+                pendingMediaDeleteName = null,
+                statusMessage = message
+            )
+        }
+    }
+
+    /**
+     * Requests the destination save picker for restoring [fileId] back to device storage.
+     */
+    fun requestRestoreDocument(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before restoring documents.")
+            }
+            return
+        }
+
+        val target = _uiState.value.files.firstOrNull { it.id == fileId }
+        if (target == null) {
+            _uiState.update {
+                it.copy(errorMessage = "Document no longer exists in vault.")
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                pendingRestoreDocument = target,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Clears [VaultUiState.pendingRestoreDocument] once the Activity launches the save picker.
+     */
+    fun consumePendingRestoreRequest() {
+        _uiState.update { it.copy(pendingRestoreDocument = null) }
+    }
+
+    /**
+     * Decrypts [documentId] directly to [destinationUri] and removes it from the vault.
+     */
+    fun restoreDocumentToUri(documentId: String, destinationUri: Uri) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before restoring documents.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isRestoring = true,
+                    activeFileId = documentId,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            try {
+                val result = repository.exportDecryptedToUri(documentId, destinationUri)
+                result.fold(
+                    onSuccess = { entity ->
+                        _uiState.update {
+                            it.copy(
+                                isRestoring = false,
+                                activeFileId = null,
+                                statusMessage = "Restored '${entity.originalName}' to device storage."
+                            )
+                        }
+                    },
+                    onFailure = { error ->
+                        _uiState.update {
+                            it.copy(
+                                isRestoring = false,
+                                activeFileId = null,
+                                errorMessage = error.message ?: "Failed to restore document."
+                            )
+                        }
+                    }
+                )
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isRestoring = false, activeFileId = null) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isRestoring = false,
+                        activeFileId = null,
+                        errorMessage = t.message ?: "Failed to restore document."
                     )
                 }
             }
@@ -262,6 +406,9 @@ class VaultViewModel(
     }
 
     companion object {
+        const val MANUAL_DELETE_STATUS =
+            "Encrypted in vault. Original file could not be removed automatically — delete it manually if desired."
+
         fun provideFactory(
             repository: VaultRepository,
             biometricAuthManager: BiometricAuthManager = BiometricAuthManager()
@@ -278,4 +425,3 @@ class VaultViewModel(
         }
     }
 }
-

@@ -1,6 +1,7 @@
 package com.cactus.goponbox.e2e
 
 import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -11,6 +12,7 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.core.content.FileProvider
@@ -417,6 +419,102 @@ class VaultEndToEndTest {
             assertFalse(activityViewModel.uiState.value.isImporting)
             assertNotNull(activityViewModel.uiState.value.errorMessage)
             assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun restoreToDeviceFlowKeepsVaultUnlockedAcrossCreateDocumentPickerAndRemovesItem() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+
+            val originalPayload = "Important deed PDF content for restore".toByteArray(Charsets.UTF_8)
+            val sourceUri = registerSafDocument("restore-1", "Property_Deed.pdf", "application/pdf", originalPayload)
+            activityViewModel.importDocument(sourceUri)
+            val imported = activityViewModel.uiState.value.files.single()
+
+            // Request restore -> Activity launches ACTION_CREATE_DOCUMENT pre-filled with name & MIME
+            activityViewModel.requestRestoreDocument(imported.id)
+            assertEquals(imported, activityViewModel.uiState.value.pendingRestoreDocument)
+            activityViewModel.consumePendingRestoreRequest()
+            activity.launchRestoreDocumentPicker(imported)
+            val startedIntent = Shadows.shadowOf(activity).nextStartedActivityForResult?.intent
+            assertNotNull("CreateDocument launcher must dispatch ACTION_CREATE_DOCUMENT", startedIntent)
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, startedIntent?.action)
+            assertEquals("application/pdf", startedIntent?.type)
+            assertEquals("Property_Deed.pdf", startedIntent?.getStringExtra(Intent.EXTRA_TITLE))
+            assertTrue(activity.isLaunchingDocumentPicker)
+
+            // Activity goes to onStop() while save picker is visible -> must remain unlocked
+            controller.pause().stop()
+            assertTrue(
+                "Vault must stay unlocked during CreateDocument restore picker",
+                activityViewModel.uiState.value.isUnlocked
+            )
+
+            // User selects destination URI -> decrypt directly to URI, wipe vault entry & .dat blob
+            val destFile = File(context.cacheDir, "restored_output_deed.pdf").apply { delete() }
+            val destUri = Uri.fromFile(destFile)
+            controller.restart().start()
+            activity.onRestorePickerResult(Activity.RESULT_OK, destUri)
+            controller.resume()
+
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertEquals(
+                "Restored 'Property_Deed.pdf' to device storage.",
+                activityViewModel.uiState.value.statusMessage
+            )
+            assertArrayEquals(originalPayload, destFile.readBytes())
+            assertTrue("Vault files must be empty after restoring sole item", activityViewModel.uiState.value.files.isEmpty())
+            assertFalse("Encrypted .dat blob must be removed after restore", File(vaultBlobsDir, imported.encryptedFileName).exists())
+            assertTrue("Restore must never create plaintext temp files in decrypted_temp", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            destFile.delete()
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun systemMediaDeleteDialogGuardKeepsVaultUnlockedOnStop() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            val sourceUri = registerSafDocument("media-1", "Photo.jpg", "image/jpeg", "JPEG-data".toByteArray())
+            activityViewModel.importDocument(sourceUri)
+
+            // Simulate non-MediaStore provider fallback status
+            assertEquals(
+                com.cactus.goponbox.ui.VaultViewModel.MANUAL_DELETE_STATUS,
+                activityViewModel.uiState.value.statusMessage
+            )
+
+            // Verify onMediaDeleteDialogResult updates status cleanly for both approved & cancelled
+            activity.onMediaDeleteDialogResult(Activity.RESULT_OK)
+            assertEquals(
+                "Moved document into vault and deleted original.",
+                activityViewModel.uiState.value.statusMessage
+            )
+
+            activity.onMediaDeleteDialogResult(Activity.RESULT_CANCELED)
+            assertEquals(
+                com.cactus.goponbox.ui.VaultViewModel.MANUAL_DELETE_STATUS,
+                activityViewModel.uiState.value.statusMessage
+            )
 
             controller.pause().stop().destroy()
         } finally {

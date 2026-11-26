@@ -1,8 +1,14 @@
 package com.cactus.goponbox.data.repository
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -10,7 +16,10 @@ import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -21,12 +30,15 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -85,6 +97,7 @@ class VaultRepositoryTest {
         vaultBlobsDir.deleteRecursively()
         tempDecryptedDir.deleteRecursively()
         sourceStagingDir.deleteRecursively()
+        DeletableTestProvider.clearEntries()
     }
 
     private fun createSourceUri(fileName: String, content: ByteArray): Uri {
@@ -211,6 +224,191 @@ class VaultRepositoryTest {
         assertTrue("Tampered blob decryption must return Result.failure", decryptResult.isFailure)
         val tempFile = File(File(tempDecryptedDir, entity.id), entity.originalName)
         assertFalse("No partial decrypted file should remain after failed authentication", tempFile.exists())
+    }
+
+    @Test
+    fun importDocumentPersistsSourceUriAndDeletesSourceWhenSupported() = runTest {
+        Robolectric.setupContentProvider(DeletableTestProvider::class.java, DeletableTestProvider.AUTHORITY)
+        val payload = "Move-into-vault payload bytes".toByteArray(Charsets.UTF_8)
+        val uri = Uri.parse("content://${DeletableTestProvider.AUTHORITY}/docs/lease.pdf")
+        DeletableTestProvider.register(uri, "lease.pdf", "application/pdf", payload.size.toLong(), allowDelete = true)
+        Shadows.shadowOf(context.contentResolver).registerInputStream(uri, ByteArrayInputStream(payload))
+
+        val result = repository.importDocument(uri)
+        assertTrue(result.isSuccess)
+        val outcome = result.getOrThrow()
+
+        assertTrue("Expected sourceDeleted=true when provider supports deletion", outcome.sourceDeleted)
+        assertNull(outcome.pendingMediaDeleteUri)
+        assertEquals(uri.toString(), outcome.document.sourceUri)
+        assertTrue(DeletableTestProvider.deletedUris.contains(uri.toString()))
+        assertTrue(File(vaultBlobsDir, outcome.document.encryptedFileName).exists())
+        assertEquals(outcome.document, vaultDao.getFileById(outcome.document.id))
+    }
+
+    @Test
+    fun importDocumentRetainsEncryptedEntryWhenSourceDeletionUnsupported() = runTest {
+        Robolectric.setupContentProvider(DeletableTestProvider::class.java, DeletableTestProvider.AUTHORITY)
+        val payload = "Read-only media provider payload".toByteArray(Charsets.UTF_8)
+        val uri = Uri.parse("content://${DeletableTestProvider.AUTHORITY}/docs/readonly_photo.jpg")
+        DeletableTestProvider.register(
+            uri,
+            "readonly_photo.jpg",
+            "image/jpeg",
+            payload.size.toLong(),
+            allowDelete = false
+        )
+        Shadows.shadowOf(context.contentResolver).registerInputStream(uri, ByteArrayInputStream(payload))
+
+        val result = repository.importDocument(uri)
+        assertTrue(result.isSuccess)
+        val outcome = result.getOrThrow()
+
+        assertFalse("Expected sourceDeleted=false when provider blocks deletion", outcome.sourceDeleted)
+        assertEquals(uri, outcome.pendingMediaDeleteUri)
+        assertEquals(uri.toString(), outcome.document.sourceUri)
+        assertFalse(DeletableTestProvider.deletedUris.contains(uri.toString()))
+        assertTrue(File(vaultBlobsDir, outcome.document.encryptedFileName).exists())
+        assertEquals(outcome.document, vaultDao.getFileById(outcome.document.id))
+    }
+
+    @Test
+    fun exportDecryptedToUriWritesExactBytesAndRemovesFromVault() = runTest {
+        val originalBytes = "Restore back to shared storage payload — গপোনবক্স".toByteArray(Charsets.UTF_8)
+        val sourceUri = createSourceUri("contract_restore.pdf", originalBytes)
+        val entity = repository.importFromUri(sourceUri).getOrThrow()
+
+        // Also create a temp decrypted cache file to confirm restore cleans it up too
+        assertTrue(repository.prepareTempDecryptedUri(entity.id).isSuccess)
+        val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+        assertTrue(blobFile.exists())
+
+        val destinationFile = File(sourceStagingDir, "restored_contract.pdf")
+        val destinationUri = Uri.fromFile(destinationFile)
+
+        val exportResult = repository.exportDecryptedToUri(entity.id, destinationUri)
+        assertTrue(
+            "exportDecryptedToUri failed: ${exportResult.exceptionOrNull()?.stackTraceToString()}",
+            exportResult.isSuccess
+        )
+        assertEquals(entity, exportResult.getOrThrow())
+        assertArrayEquals(originalBytes, destinationFile.readBytes())
+        assertFalse("Encrypted .dat blob must be removed after successful restore", blobFile.exists())
+        assertNull("Room entry must be removed after successful restore", vaultDao.getFileById(entity.id))
+        assertTrue("No temp cache files may remain after restore", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+    }
+
+    @Test
+    fun exportDecryptedToUriFailurePreservesVaultEntryAndBlob() = runTest {
+        val payload = "Keep safe when destination fails".toByteArray(Charsets.UTF_8)
+        val entity = repository.importFromUri(createSourceUri("safe.txt", payload)).getOrThrow()
+        val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+
+        // Register an OutputStream that fails on write to simulate provider I/O failure
+        val badDestinationUri = Uri.parse("content://com.cactus.goponbox.nonexistent/cannot_write")
+        val failingStream = object : OutputStream() {
+            override fun write(b: Int) {
+                throw IOException("Simulated destination write failure")
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                throw IOException("Simulated destination write failure")
+            }
+        }
+        Shadows.shadowOf(context.contentResolver).registerOutputStream(badDestinationUri, failingStream)
+        val exportResult = repository.exportDecryptedToUri(entity.id, badDestinationUri)
+
+        assertTrue("Export to unreadable/invalid provider URI must fail", exportResult.isFailure)
+        assertTrue("Encrypted .dat blob must remain intact on failed restore", blobFile.exists())
+        assertNotNull("Room entry must remain intact on failed restore", vaultDao.getFileById(entity.id))
+    }
+
+    @Test
+    fun resolveMediaStoreUriExtractsMediaProviderUriFromMediaDocuments() {
+        val imageDocUri = Uri.parse("content://com.android.providers.media.documents/document/image%3A42")
+        val resolved = repository.resolveMediaStoreUri(imageDocUri)
+
+        assertNotNull(resolved)
+        assertEquals(
+            Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "42"),
+            resolved
+        )
+
+        val nonMediaUri = Uri.parse("content://com.example.other/file/99")
+        assertNull(repository.resolveMediaStoreUri(nonMediaUri))
+    }
+
+    class DeletableTestProvider : ContentProvider() {
+        private data class Entry(
+            val name: String,
+            val mimeType: String,
+            val size: Long,
+            val allowDelete: Boolean
+        )
+
+        override fun onCreate(): Boolean = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor? {
+            val entry = entries[uri.toString()] ?: return null
+            val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            val cursor = MatrixCursor(cols)
+            val row = cols.map { col ->
+                when (col) {
+                    OpenableColumns.DISPLAY_NAME -> entry.name
+                    OpenableColumns.SIZE -> entry.size
+                    else -> null
+                }
+            }
+            cursor.addRow(row)
+            return cursor
+        }
+
+        override fun getType(uri: Uri): String? = entries[uri.toString()]?.mimeType
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            val entry = entries[uri.toString()] ?: return 0
+            if (!entry.allowDelete) {
+                throw SecurityException("Delete denied for read-only entry: $uri")
+            }
+            deletedUris.add(uri.toString())
+            return 1
+        }
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?
+        ): Int = 0
+
+        companion object {
+            const val AUTHORITY = "com.cactus.goponbox.deletabletest"
+            private val entries = mutableMapOf<String, Entry>()
+            val deletedUris = mutableSetOf<String>()
+
+            fun register(
+                uri: Uri,
+                name: String,
+                mimeType: String,
+                size: Long,
+                allowDelete: Boolean
+            ) {
+                entries[uri.toString()] = Entry(name, mimeType, size, allowDelete)
+            }
+
+            fun clearEntries() {
+                entries.clear()
+                deletedUris.clear()
+            }
+        }
     }
 }
 
