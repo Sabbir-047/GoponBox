@@ -1,0 +1,144 @@
+package com.cactus.goponbox.data.db
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class VaultDatabaseTest {
+
+    private lateinit var context: Context
+    private lateinit var database: VaultDatabase
+    private lateinit var dao: VaultDao
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        dao = database.vaultDao()
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun insertAndRetrieveFileById() = runTest {
+        val entity = VaultFileEntity(
+            id = "uuid-001",
+            originalName = "passport_scan.pdf",
+            mimeType = "application/pdf",
+            encryptedFileName = "uuid-001.enc",
+            fileSizeBytes = 204_800L,
+            createdAt = 1_700_000_000_000L
+        )
+
+        dao.insertFile(entity)
+        val loaded = dao.getFileById("uuid-001")
+
+        assertNotNull(loaded)
+        assertEquals(entity.id, loaded?.id)
+        assertEquals(entity.originalName, loaded?.originalName)
+        assertEquals(entity.mimeType, loaded?.mimeType)
+        assertEquals(entity.encryptedFileName, loaded?.encryptedFileName)
+        assertEquals(entity.fileSizeBytes, loaded?.fileSizeBytes)
+        assertEquals(entity.createdAt, loaded?.createdAt)
+    }
+
+    @Test
+    fun getAllFilesReturnsNewestFirst() = runTest {
+        val oldest = VaultFileEntity("id-1", "old.txt", "text/plain", "id-1.enc", 10L, 1000L)
+        val middle = VaultFileEntity("id-2", "mid.txt", "text/plain", "id-2.enc", 20L, 2000L)
+        val newest = VaultFileEntity("id-3", "new.txt", "text/plain", "id-3.enc", 30L, 3000L)
+
+        dao.insertFile(oldest)
+        dao.insertFile(newest)
+        dao.insertFile(middle)
+
+        val ordered = dao.getAllFiles().first()
+
+        assertEquals(listOf("id-3", "id-2", "id-1"), ordered.map { it.id })
+    }
+
+    @Test
+    fun insertWithDuplicateIdReplacesCleanly() = runTest {
+        val initial = VaultFileEntity(
+            id = "dup-id",
+            originalName = "draft_v1.docx",
+            mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            encryptedFileName = "dup-id.enc",
+            fileSizeBytes = 1024L,
+            createdAt = 1000L
+        )
+        val updated = initial.copy(
+            originalName = "final_v2.docx",
+            fileSizeBytes = 4096L,
+            createdAt = 5000L
+        )
+
+        dao.insertFile(initial)
+        dao.insertFile(updated)
+
+        val all = dao.getAllFiles().first()
+        val fetched = dao.getFileById("dup-id")
+
+        assertEquals(1, all.size)
+        assertEquals("final_v2.docx", fetched?.originalName)
+        assertEquals(4096L, fetched?.fileSizeBytes)
+        assertEquals(5000L, fetched?.createdAt)
+    }
+
+    @Test
+    fun deleteByIdRemovesOnlyTargetRecord() = runTest {
+        val keepA = VaultFileEntity("keep-a", "a.png", "image/png", "keep-a.enc", 111L, 100L)
+        val target = VaultFileEntity("target-b", "b.png", "image/png", "target-b.enc", 222L, 200L)
+        val keepC = VaultFileEntity("keep-c", "c.png", "image/png", "keep-c.enc", 333L, 300L)
+
+        dao.insertFile(keepA)
+        dao.insertFile(target)
+        dao.insertFile(keepC)
+
+        dao.deleteFileById("target-b")
+
+        assertNull(dao.getFileById("target-b"))
+        val remainingIds = dao.getAllFiles().first().map { it.id }
+        assertEquals(listOf("keep-c", "keep-a"), remainingIds)
+    }
+
+    @Test
+    fun queryAndDeleteNonExistentIdHandledGracefully() = runTest {
+        val existing = VaultFileEntity("exists-1", "doc.txt", "text/plain", "exists-1.enc", 64L, 500L)
+        dao.insertFile(existing)
+
+        val missing = dao.getFileById("non-existent-uuid-999")
+        dao.deleteFileById("non-existent-uuid-999")
+
+        assertNull(missing)
+        assertEquals(1, dao.getAllFiles().first().size)
+    }
+
+    @Test
+    fun singletonDatabaseReturnsSameInstance() {
+        val firstInstance = VaultDatabase.getInstance(context)
+        val secondInstance = VaultDatabase.getInstance(context)
+
+        assertSame(firstInstance, secondInstance)
+    }
+}
+
