@@ -73,7 +73,7 @@ class VaultRepositoryTest {
             cryptoEngine = testCryptoEngine,
             ioDispatcher = UnconfinedTestDispatcher(),
             fileUriResolver = { file ->
-                assertEquals(tempDecryptedDir.canonicalPath, file.parentFile?.canonicalPath)
+                assertEquals(tempDecryptedDir.canonicalPath, file.parentFile?.parentFile?.canonicalPath)
                 Uri.fromFile(file)
             }
         )
@@ -126,8 +126,8 @@ class VaultRepositoryTest {
         )
         assertEquals(FileProvider::class.java.name, providerInfo?.name)
 
-        val decryptedFile = File(tempDecryptedDir, "tax_return_2026.pdf")
-        assertTrue("Decrypted file must exist in cache/decrypted_temp", decryptedFile.exists())
+        val decryptedFile = File(File(tempDecryptedDir, entity.id), "tax_return_2026.pdf")
+        assertTrue("Decrypted file must exist in cache/decrypted_temp/<id>/", decryptedFile.exists())
         assertArrayEquals(originalBytes, decryptedFile.readBytes())
 
         val streamBytes = context.contentResolver.openInputStream(contentUri)?.use { it.readBytes() }
@@ -156,7 +156,7 @@ class VaultRepositoryTest {
         assertTrue(repository.prepareTempDecryptedUri(entity.id).isSuccess)
 
         val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
-        val tempFile = File(tempDecryptedDir, entity.originalName)
+        val tempFile = File(File(tempDecryptedDir, entity.id), entity.originalName)
         assertTrue(blobFile.exists())
         assertTrue(tempFile.exists())
 
@@ -175,7 +175,7 @@ class VaultRepositoryTest {
         assertTrue(repository.prepareTempDecryptedUri(entity.id).isSuccess)
 
         val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
-        val tempFile = File(tempDecryptedDir, entity.originalName)
+        val tempFile = File(File(tempDecryptedDir, entity.id), entity.originalName)
         assertTrue(blobFile.exists())
         assertTrue(tempFile.exists())
 
@@ -209,7 +209,7 @@ class VaultRepositoryTest {
         val decryptResult = repository.prepareTempDecryptedUri(entity.id)
 
         assertTrue("Tampered blob decryption must return Result.failure", decryptResult.isFailure)
-        val tempFile = File(tempDecryptedDir, entity.originalName)
+        val tempFile = File(File(tempDecryptedDir, entity.id), entity.originalName)
         assertFalse("No partial decrypted file should remain after failed authentication", tempFile.exists())
     }
 }

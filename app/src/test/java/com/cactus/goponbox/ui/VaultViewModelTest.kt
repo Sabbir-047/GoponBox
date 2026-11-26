@@ -220,7 +220,7 @@ class VaultViewModelTest {
         viewModel.requestOpenDocument(stored.id)
 
         assertNotNull(viewModel.uiState.value.pendingViewUri)
-        assertTrue(File(tempDecryptedDir, "Medical_Report.pdf").exists())
+        assertTrue(File(File(tempDecryptedDir, stored.id), "Medical_Report.pdf").exists())
         assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
 
         viewModel.lockVault()
