@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -332,14 +333,23 @@ class VaultEndToEndTest {
             activityViewModel.onAuthenticationSucceeded()
             assertTrue(activityViewModel.uiState.value.isUnlocked)
 
-            // 1. Launch SAF document picker -> system moves MainActivity to onStop()
+            // 1. Launch real SAF OpenDocument picker -> exercises ActivityResultRegistry requestCode
+            //    and FragmentActivity compatibility, then system moves MainActivity to onStop()
             val pickedUri = registerSafDocument(
                 docId = "picker-1",
                 fileName = "Picker_Doc.pdf",
                 mimeType = "application/pdf",
                 content = "Picked PDF bytes".toByteArray()
             )
-            activity.launchDocumentPickerSafely { /* simulates DocumentsUI overlay */ }
+            activity.launchOpenDocumentPicker()
+            val startedForResult = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("OpenDocument launcher must dispatch ACTION_OPEN_DOCUMENT", startedForResult)
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, startedForResult.intent.action)
+            assertNull(
+                "Launching SAF OpenDocument must not throw 16-bit requestCode error",
+                activityViewModel.uiState.value.errorMessage
+            )
+
             controller.pause().stop()
 
             assertTrue(

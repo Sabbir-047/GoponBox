@@ -5,9 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
@@ -24,9 +24,10 @@ import com.cactus.goponbox.ui.VaultViewModel
 /**
  * Primary entry activity for গোপনবক্স (GoponBox).
  *
- * Extends [FragmentActivity] for AndroidX BiometricPrompt compatibility, enforces
- * [WindowManager.LayoutParams.FLAG_SECURE] on the window surface, preserves unlock state
- * across system SAF document picker handoffs, and locks + wipes `decrypted_temp` on stop.
+ * Extends [FragmentActivity] for AndroidX BiometricPrompt compatibility, registers the SAF
+ * [OpenDocument] contract before `onStart()`, enforces [WindowManager.LayoutParams.FLAG_SECURE],
+ * preserves unlock state across SAF document picker handoffs, and locks + wipes `decrypted_temp`
+ * on stop.
  */
 class MainActivity : FragmentActivity() {
 
@@ -48,6 +49,11 @@ class MainActivity : FragmentActivity() {
         viewModelFactoryOverride ?: VaultViewModel.provideFactory(vaultRepository)
     }
 
+    private val openDocumentLauncher: ActivityResultLauncher<Array<String>> =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { selectedUri ->
+            onDocumentPickerResult(selectedUri)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
@@ -65,12 +71,6 @@ class MainActivity : FragmentActivity() {
         setContent {
             GoponBoxTheme {
                 val uiState by viewModel.uiState.collectAsState()
-
-                val openDocumentLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.OpenDocument()
-                ) { selectedUri ->
-                    onDocumentPickerResult(selectedUri)
-                }
 
                 LaunchedEffect(uiState.pendingViewUri) {
                     val uri = uiState.pendingViewUri ?: return@LaunchedEffect
@@ -102,16 +102,18 @@ class MainActivity : FragmentActivity() {
                     onUnlockClick = { viewModel.authenticate(this@MainActivity) },
                     onLockClick = { viewModel.lockVault() },
                     onSearchQueryChange = viewModel::updateSearchQuery,
-                    onImportClick = {
-                        launchDocumentPickerSafely {
-                            openDocumentLauncher.launch(arrayOf("*/*"))
-                        }
-                    },
+                    onImportClick = { launchOpenDocumentPicker() },
                     onOpenDocument = viewModel::requestOpenDocument,
                     onDeleteDocument = viewModel::deleteDocument,
                     onClearMessages = viewModel::clearMessages
                 )
             }
+        }
+    }
+
+    internal fun launchOpenDocumentPicker() {
+        launchDocumentPickerSafely {
+            openDocumentLauncher.launch(arrayOf("*/*"))
         }
     }
 
