@@ -11,11 +11,15 @@ data class VaultUiState(
     val files: List<VaultFileEntity> = emptyList(),
     val searchQuery: String = "",
     val isImporting: Boolean = false,
+    val isRestoring: Boolean = false,
     val activeFileId: String? = null,
     val errorMessage: String? = null,
     val statusMessage: String? = null,
     val pendingViewUri: Uri? = null,
-    val pendingViewMimeType: String? = null
+    val pendingViewMimeType: String? = null,
+    val pendingMediaDeleteUri: Uri? = null,
+    val pendingMediaDeleteName: String? = null,
+    val pendingRestoreDocument: VaultFileEntity? = null
 ) {
     /**
      * Returns [files] filtered case-insensitively by [searchQuery] across name and MIME type.
@@ -30,4 +34,3 @@ data class VaultUiState(
             }
         }
 }
-

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
@@ -108,6 +109,7 @@ fun VaultRootScreen(
     onSearchQueryChange: (String) -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
+    onRestoreDocument: (String) -> Unit = {},
     onDeleteDocument: (String) -> Unit,
     onClearMessages: () -> Unit
 ) {
@@ -127,6 +129,7 @@ fun VaultRootScreen(
                 onSearchQueryChange = onSearchQueryChange,
                 onImportClick = onImportClick,
                 onOpenDocument = onOpenDocument,
+                onRestoreDocument = onRestoreDocument,
                 onDeleteDocument = onDeleteDocument,
                 onClearMessages = onClearMessages
             )
@@ -247,10 +250,12 @@ private fun UnlockedVaultScreen(
     onSearchQueryChange: (String) -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
+    onRestoreDocument: (String) -> Unit,
     onDeleteDocument: (String) -> Unit,
     onClearMessages: () -> Unit
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     val filteredFiles = uiState.filteredFiles
 
     Scaffold(
@@ -288,7 +293,7 @@ private fun UnlockedVaultScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = { if (!uiState.isImporting) onImportClick() },
+                onClick = { if (!uiState.isImporting && !uiState.isRestoring) onImportClick() },
                 containerColor = Emerald500,
                 contentColor = Emerald950,
                 icon = {
@@ -419,7 +424,7 @@ private fun UnlockedVaultScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (uiState.files.isEmpty()) {
-                                "Tap \"Import Document\" to encrypt a file with AES-256-GCM."
+                                "Tap \"Import Document\" to move a file into the AES-256-GCM vault."
                             } else {
                                 "Try another filename or MIME type keyword."
                             },
@@ -438,14 +443,42 @@ private fun UnlockedVaultScreen(
                     items(filteredFiles, key = { it.id }) { file ->
                         VaultDocumentCard(
                             file = file,
-                            isDecrypting = uiState.activeFileId == file.id,
+                            isBusy = uiState.activeFileId == file.id,
                             onOpenClick = { onOpenDocument(file.id) },
+                            onRestoreClick = { pendingRestoreTarget = file },
                             onDeleteClick = { pendingDeleteTarget = file }
                         )
                     }
                 }
             }
         }
+    }
+
+    pendingRestoreTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingRestoreTarget = null },
+            title = { Text("Restore document to device?") },
+            text = {
+                Text(
+                    "Restore '${target.originalName}' back to device storage and remove from vault?"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onRestoreDocument(target.id)
+                        pendingRestoreTarget = null
+                    }
+                ) {
+                    Text("Restore", color = MaterialTheme.colorScheme.primary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     pendingDeleteTarget?.let { target ->
@@ -479,8 +512,9 @@ private fun UnlockedVaultScreen(
 @Composable
 private fun VaultDocumentCard(
     file: VaultFileEntity,
-    isDecrypting: Boolean,
+    isBusy: Boolean,
     onOpenClick: () -> Unit,
+    onRestoreClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     Card(
@@ -543,7 +577,7 @@ private fun VaultDocumentCard(
                 }
             }
 
-            if (isDecrypting) {
+            if (isBusy) {
                 CircularProgressIndicator(
                     modifier = Modifier
                         .padding(horizontal = 10.dp)
@@ -556,6 +590,13 @@ private fun VaultDocumentCard(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = "Decrypt and open ${file.originalName}",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                IconButton(onClick = onRestoreClick) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Restore ${file.originalName} to device",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
@@ -586,4 +627,3 @@ private fun formatReadableSize(bytes: Long): String {
     val gb = mb / 1024.0
     return String.format(Locale.US, "%.2f GB", gb)
 }
-

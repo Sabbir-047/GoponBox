@@ -2,6 +2,7 @@ package com.cactus.goponbox.security
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -29,32 +30,40 @@ class KeystoreManager internal constructor(
     fun getOrCreateMasterKey(): SecretKey {
         testKeyProvider?.let { return it.invoke() }
 
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER).apply {
-            load(null)
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER).apply {
+                load(null)
+            }
+
+            if (keyStore.containsAlias(KEY_ALIAS)) {
+                val existingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                if (existingKey != null) {
+                    return existingKey
+                }
+            }
+
+            val keyGenerator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                ANDROID_KEYSTORE_PROVIDER
+            )
+
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(AES_KEY_SIZE_BITS)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("Android Keystore master key access failed: ${e.message}", e)
+        } catch (e: RuntimeException) {
+            throw SecurityException("Android Keystore provider error: ${e.message}", e)
         }
-
-        val existingEntry = keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
-        if (existingEntry != null) {
-            return existingEntry.secretKey
-        }
-
-        val keyGenerator = KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES,
-            ANDROID_KEYSTORE_PROVIDER
-        )
-
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(AES_KEY_SIZE_BITS)
-            .setRandomizedEncryptionRequired(true)
-            .build()
-
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
     }
 
     /**
@@ -69,8 +78,14 @@ class KeystoreManager internal constructor(
             return createEncryptCipher(testProvider.invoke())
         }
 
-        return Cipher.getInstance(TRANSFORMATION).apply {
-            init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        try {
+            return Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+            }
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("Failed to initialize encryption cipher: ${e.message}", e)
+        } catch (e: RuntimeException) {
+            throw SecurityException("Keystore encryption cipher initialization error: ${e.message}", e)
         }
     }
 
@@ -87,9 +102,13 @@ class KeystoreManager internal constructor(
     }
 
     internal fun createEncryptCipher(secretKey: SecretKey): Cipher {
-        val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
-        return Cipher.getInstance(TRANSFORMATION).apply {
-            init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        try {
+            val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+            return Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+            }
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("Failed to initialize test encryption cipher: ${e.message}", e)
         }
     }
 
@@ -97,8 +116,14 @@ class KeystoreManager internal constructor(
         require(iv.size == GCM_IV_LENGTH_BYTES) {
             "Expected $GCM_IV_LENGTH_BYTES-byte GCM IV, got ${iv.size} bytes."
         }
-        return Cipher.getInstance(TRANSFORMATION).apply {
-            init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        try {
+            return Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+            }
+        } catch (e: GeneralSecurityException) {
+            throw SecurityException("Failed to initialize decryption cipher: ${e.message}", e)
+        } catch (e: RuntimeException) {
+            throw SecurityException("Keystore decryption cipher initialization error: ${e.message}", e)
         }
     }
 

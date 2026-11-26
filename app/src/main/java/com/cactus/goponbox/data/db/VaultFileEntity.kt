@@ -17,6 +17,6 @@ data class VaultFileEntity(
     val mimeType: String,
     val encryptedFileName: String,
     val fileSizeBytes: Long,
-    val createdAt: Long
+    val createdAt: Long,
+    val sourceUri: String? = null
 )
-

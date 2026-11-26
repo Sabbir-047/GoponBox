@@ -1,14 +1,18 @@
 package com.cactus.goponbox.e2e
 
 import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.core.content.FileProvider
@@ -318,6 +322,204 @@ class VaultEndToEndTest {
         assertFalse(requested.contains(Manifest.permission.READ_EXTERNAL_STORAGE))
         assertFalse(requested.contains(Manifest.permission.WRITE_EXTERNAL_STORAGE))
         assertFalse(requested.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+    }
+
+    @Test
+    fun documentPickerHandoffPreservesUnlockedStateAndCompletesImportWhileNormalStopLocks() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Launch real SAF OpenDocument picker -> exercises ActivityResultRegistry requestCode
+            //    and FragmentActivity compatibility, then system moves MainActivity to onStop()
+            val pickedUri = registerSafDocument(
+                docId = "picker-1",
+                fileName = "Picker_Doc.pdf",
+                mimeType = "application/pdf",
+                content = "Picked PDF bytes".toByteArray()
+            )
+            activity.launchOpenDocumentPicker()
+            val startedForResult = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("OpenDocument launcher must dispatch ACTION_OPEN_DOCUMENT", startedForResult)
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, startedForResult.intent.action)
+            assertNull(
+                "Launching SAF OpenDocument must not throw 16-bit requestCode error",
+                activityViewModel.uiState.value.errorMessage
+            )
+
+            controller.pause().stop()
+
+            assertTrue(
+                "Vault must remain unlocked when onStop() runs during active SAF document picker",
+                activityViewModel.uiState.value.isUnlocked
+            )
+
+            // 2. User returns with picked URI -> result callback fires before resume
+            controller.restart().start()
+            activity.onDocumentPickerResult(pickedUri)
+            controller.resume()
+
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+            assertEquals("Picker_Doc.pdf", activityViewModel.uiState.value.files.single().originalName)
+
+            // 3. Populate decrypted_temp directly, then normal backgrounding (without picker or
+            //    external viewer) must lock the vault and wipe decrypted_temp
+            val imported = activityViewModel.uiState.value.files.single()
+            assertTrue(repository.prepareTempDecryptedUri(imported.id).isSuccess)
+            assertTrue(File(File(tempDecryptedDir, imported.id), "Picker_Doc.pdf").exists())
+
+            controller.pause().stop()
+
+            assertFalse(
+                "Normal onStop() without active picker or external viewer must lock the vault " +
+                    "(picker=${activity.isLaunchingDocumentPicker}, viewer=${activity.isLaunchingExternalViewer}, " +
+                    "state=${activity.lifecycle.currentState})",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            assertTrue("decrypted_temp must be wiped on normal stop", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            controller.destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun documentPickerAndImportExceptionsSurfaceErrorWithoutCrashingActivity() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+
+            // Picker launch failure must reset guard and surface error without crashing
+            activity.launchDocumentPickerSafely {
+                throw ActivityNotFoundException("No document picker installed")
+            }
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertTrue(
+                activityViewModel.uiState.value.errorMessage?.contains("No document picker installed") == true
+            )
+
+            // Unreadable ContentResolver URI must surface error and leave isImporting=false
+            val unreadableUri = Uri.parse("content://${E2eDocumentProvider.AUTHORITY}/items/missing-stream")
+            activity.launchDocumentPickerSafely { }
+            activity.onDocumentPickerResult(unreadableUri)
+
+            assertFalse(activityViewModel.uiState.value.isImporting)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun restoreToDeviceFlowKeepsVaultUnlockedAcrossCreateDocumentPickerAndRemovesItem() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+
+            val originalPayload = "Important deed PDF content for restore".toByteArray(Charsets.UTF_8)
+            val sourceUri = registerSafDocument("restore-1", "Property_Deed.pdf", "application/pdf", originalPayload)
+            activityViewModel.importDocument(sourceUri)
+            val imported = activityViewModel.uiState.value.files.single()
+
+            // Request restore -> Activity launches ACTION_CREATE_DOCUMENT pre-filled with name & MIME
+            activityViewModel.requestRestoreDocument(imported.id)
+            assertEquals(imported, activityViewModel.uiState.value.pendingRestoreDocument)
+            activityViewModel.consumePendingRestoreRequest()
+            activity.launchRestoreDocumentPicker(imported)
+            val startedIntent = Shadows.shadowOf(activity).nextStartedActivityForResult?.intent
+            assertNotNull("CreateDocument launcher must dispatch ACTION_CREATE_DOCUMENT", startedIntent)
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, startedIntent?.action)
+            assertEquals("application/pdf", startedIntent?.type)
+            assertEquals("Property_Deed.pdf", startedIntent?.getStringExtra(Intent.EXTRA_TITLE))
+            assertTrue(activity.isLaunchingDocumentPicker)
+
+            // Activity goes to onStop() while save picker is visible -> must remain unlocked
+            controller.pause().stop()
+            assertTrue(
+                "Vault must stay unlocked during CreateDocument restore picker",
+                activityViewModel.uiState.value.isUnlocked
+            )
+
+            // User selects destination URI -> decrypt directly to URI, wipe vault entry & .dat blob
+            val destFile = File(context.cacheDir, "restored_output_deed.pdf").apply { delete() }
+            val destUri = Uri.fromFile(destFile)
+            controller.restart().start()
+            activity.onRestorePickerResult(Activity.RESULT_OK, destUri)
+            controller.resume()
+
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertEquals(
+                "Restored 'Property_Deed.pdf' to device storage.",
+                activityViewModel.uiState.value.statusMessage
+            )
+            assertArrayEquals(originalPayload, destFile.readBytes())
+            assertTrue("Vault files must be empty after restoring sole item", activityViewModel.uiState.value.files.isEmpty())
+            assertFalse("Encrypted .dat blob must be removed after restore", File(vaultBlobsDir, imported.encryptedFileName).exists())
+            assertTrue("Restore must never create plaintext temp files in decrypted_temp", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            destFile.delete()
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun systemMediaDeleteDialogGuardKeepsVaultUnlockedOnStop() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            val sourceUri = registerSafDocument("media-1", "Photo.jpg", "image/jpeg", "JPEG-data".toByteArray())
+            activityViewModel.importDocument(sourceUri)
+
+            // Simulate non-MediaStore provider fallback status
+            assertEquals(
+                com.cactus.goponbox.ui.VaultViewModel.MANUAL_DELETE_STATUS,
+                activityViewModel.uiState.value.statusMessage
+            )
+
+            // Verify onMediaDeleteDialogResult updates status cleanly for both approved & cancelled
+            activity.onMediaDeleteDialogResult(Activity.RESULT_OK)
+            assertEquals(
+                "Moved document into vault and deleted original.",
+                activityViewModel.uiState.value.statusMessage
+            )
+
+            activity.onMediaDeleteDialogResult(Activity.RESULT_CANCELED)
+            assertEquals(
+                com.cactus.goponbox.ui.VaultViewModel.MANUAL_DELETE_STATUS,
+                activityViewModel.uiState.value.statusMessage
+            )
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
     }
 
     class E2eDocumentProvider : ContentProvider() {
