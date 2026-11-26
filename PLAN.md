@@ -1,8 +1,7 @@
 # গোপনবক্স (GoponBox) — Universal Master Plan
 
 **Project:** গোপনবক্স (GoponBox) — Hardware-Backed Secure File Vault for Android  
-**Package Name:** `com.cactus.goponbox`  
-**Course Context:** Solo Native Android Operating Systems Lab Project
+**Package Name:** `com.cactus.goponbox`
 
 ---
 
@@ -105,7 +104,7 @@ Development proceeds strictly layer by layer. Each layer must be verified and do
 
 ## 5. Bash Automation Strategy (`scripts/`)
 
-To support reproducible workflows in both **VirtualBox Ubuntu** (primary OS Lab environment) and **Windows Git Bash**, all automation scripts live in `scripts/` and follow strict conventions:
+To support reproducible workflows in both **VirtualBox Ubuntu (Linux)** and **Windows Git Bash**, all automation scripts live in `scripts/` and follow strict conventions:
 
 - **POSIX/Bash Compatibility:** Written in clean `#!/usr/bin/env bash` with LF (`\n`) line endings and executable permissions (`chmod +x`).
 - **Zero Side Effects on Audit:** Diagnostic scripts (starting with `scripts/check_env.sh`) read environment state and report clear `[PASS]` / `[MISSING]` statuses without silently mutating system configuration.
