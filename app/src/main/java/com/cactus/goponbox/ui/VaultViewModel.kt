@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.BiometricAuthResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -116,25 +117,37 @@ class VaultViewModel(
             _uiState.update {
                 it.copy(isImporting = true, errorMessage = null, statusMessage = null)
             }
-            val result = repository.importFromUri(uri)
-            result.fold(
-                onSuccess = { entity ->
-                    _uiState.update {
-                        it.copy(
-                            isImporting = false,
-                            statusMessage = "Encrypted and stored \"${entity.originalName}\"."
-                        )
+            try {
+                val result = repository.importFromUri(uri)
+                result.fold(
+                    onSuccess = { entity ->
+                        _uiState.update {
+                            it.copy(
+                                isImporting = false,
+                                statusMessage = "Encrypted and stored \"${entity.originalName}\"."
+                            )
+                        }
+                    },
+                    onFailure = { error ->
+                        _uiState.update {
+                            it.copy(
+                                isImporting = false,
+                                errorMessage = error.message ?: "Failed to import document."
+                            )
+                        }
                     }
-                },
-                onFailure = { error ->
-                    _uiState.update {
-                        it.copy(
-                            isImporting = false,
-                            errorMessage = error.message ?: "Failed to import document."
-                        )
-                    }
+                )
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isImporting = false) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isImporting = false,
+                        errorMessage = t.message ?: "Failed to import document."
+                    )
                 }
-            )
+            }
         }
     }
 
@@ -235,10 +248,17 @@ class VaultViewModel(
     }
 
     /**
+     * Surfaces an operational or viewer dispatch error cleanly in UI state.
+     */
+    fun reportError(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    /**
      * Surfaces an external viewer dispatch error cleanly in UI state.
      */
     fun reportViewerError(message: String) {
-        _uiState.update { it.copy(errorMessage = message) }
+        reportError(message)
     }
 
     companion object {

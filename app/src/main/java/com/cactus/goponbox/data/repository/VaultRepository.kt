@@ -61,7 +61,9 @@ class VaultRepository internal constructor(
         try {
             val contentResolver = appContext.contentResolver
             val (resolvedName, _) = resolveMetadata(uri, displayNameOverride)
-            val mimeType = contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+            val mimeType = runCatching { contentResolver.getType(uri) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
                 ?: DEFAULT_MIME_TYPE
 
             val rawInput = contentResolver.openInputStream(uri)

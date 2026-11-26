@@ -1,6 +1,7 @@
 package com.cactus.goponbox.e2e
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -318,6 +319,99 @@ class VaultEndToEndTest {
         assertFalse(requested.contains(Manifest.permission.READ_EXTERNAL_STORAGE))
         assertFalse(requested.contains(Manifest.permission.WRITE_EXTERNAL_STORAGE))
         assertFalse(requested.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+    }
+
+    @Test
+    fun documentPickerHandoffPreservesUnlockedStateAndCompletesImportWhileNormalStopLocks() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Launch SAF document picker -> system moves MainActivity to onStop()
+            val pickedUri = registerSafDocument(
+                docId = "picker-1",
+                fileName = "Picker_Doc.pdf",
+                mimeType = "application/pdf",
+                content = "Picked PDF bytes".toByteArray()
+            )
+            activity.launchDocumentPickerSafely { /* simulates DocumentsUI overlay */ }
+            controller.pause().stop()
+
+            assertTrue(
+                "Vault must remain unlocked when onStop() runs during active SAF document picker",
+                activityViewModel.uiState.value.isUnlocked
+            )
+
+            // 2. User returns with picked URI -> result callback fires before resume
+            controller.restart().start()
+            activity.onDocumentPickerResult(pickedUri)
+            controller.resume()
+
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+            assertEquals("Picker_Doc.pdf", activityViewModel.uiState.value.files.single().originalName)
+
+            // 3. Populate decrypted_temp directly, then normal backgrounding (without picker or
+            //    external viewer) must lock the vault and wipe decrypted_temp
+            val imported = activityViewModel.uiState.value.files.single()
+            assertTrue(repository.prepareTempDecryptedUri(imported.id).isSuccess)
+            assertTrue(File(File(tempDecryptedDir, imported.id), "Picker_Doc.pdf").exists())
+
+            controller.pause().stop()
+
+            assertFalse(
+                "Normal onStop() without active picker or external viewer must lock the vault " +
+                    "(picker=${activity.isLaunchingDocumentPicker}, viewer=${activity.isLaunchingExternalViewer}, " +
+                    "state=${activity.lifecycle.currentState})",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            assertTrue("decrypted_temp must be wiped on normal stop", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            controller.destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun documentPickerAndImportExceptionsSurfaceErrorWithoutCrashingActivity() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(repository)
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+
+            // Picker launch failure must reset guard and surface error without crashing
+            activity.launchDocumentPickerSafely {
+                throw ActivityNotFoundException("No document picker installed")
+            }
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertTrue(
+                activityViewModel.uiState.value.errorMessage?.contains("No document picker installed") == true
+            )
+
+            // Unreadable ContentResolver URI must surface error and leave isImporting=false
+            val unreadableUri = Uri.parse("content://${E2eDocumentProvider.AUTHORITY}/items/missing-stream")
+            activity.launchDocumentPickerSafely { }
+            activity.onDocumentPickerResult(unreadableUri)
+
+            assertFalse(activityViewModel.uiState.value.isImporting)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
     }
 
     class E2eDocumentProvider : ContentProvider() {
