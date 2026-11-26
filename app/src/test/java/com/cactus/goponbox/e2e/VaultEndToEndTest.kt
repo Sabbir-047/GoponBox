@@ -1,0 +1,376 @@
+package com.cactus.goponbox.e2e
+
+import android.Manifest
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.view.WindowManager
+import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.cactus.goponbox.MainActivity
+import com.cactus.goponbox.data.db.VaultDatabase
+import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.security.CryptoEngine
+import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.ui.VaultViewModel
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.Executor
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class VaultEndToEndTest {
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private val directExecutor = Executor { runnable -> runnable.run() }
+
+    private lateinit var context: Context
+    private lateinit var database: VaultDatabase
+    private lateinit var repository: VaultRepository
+    private lateinit var viewModelStore: ViewModelStore
+    private lateinit var viewModel: VaultViewModel
+    private lateinit var vaultBlobsDir: File
+    private lateinit var tempDecryptedDir: File
+
+    private fun generateTestKey(): SecretKey {
+        val generator = KeyGenerator.getInstance("AES")
+        generator.init(256)
+        return generator.generateKey()
+    }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        context = ApplicationProvider.getApplicationContext()
+        vaultBlobsDir = File(context.filesDir, VaultRepository.VAULT_BLOBS_DIR)
+        tempDecryptedDir = File(context.cacheDir, VaultRepository.DECRYPTED_TEMP_DIR)
+
+        vaultBlobsDir.deleteRecursively()
+        tempDecryptedDir.deleteRecursively()
+
+        Robolectric.setupContentProvider(E2eDocumentProvider::class.java, E2eDocumentProvider.AUTHORITY)
+
+        database = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(directExecutor)
+            .setTransactionExecutor(directExecutor)
+            .build()
+
+        val testKey = generateTestKey()
+        val cryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { testKey }))
+        repository = VaultRepository(
+            context = context,
+            vaultDao = database.vaultDao(),
+            cryptoEngine = cryptoEngine,
+            ioDispatcher = testDispatcher,
+            fileUriResolver = { file -> Uri.fromFile(file) }
+        )
+
+        viewModelStore = ViewModelStore()
+        viewModel = ViewModelProvider(
+            viewModelStore,
+            VaultViewModel.provideFactory(repository)
+        )[VaultViewModel::class.java]
+    }
+
+    @After
+    fun tearDown() {
+        if (::viewModelStore.isInitialized) {
+            viewModelStore.clear()
+        }
+        if (::database.isInitialized) {
+            database.close()
+        }
+        if (::vaultBlobsDir.isInitialized) {
+            vaultBlobsDir.deleteRecursively()
+        }
+        if (::tempDecryptedDir.isInitialized) {
+            tempDecryptedDir.deleteRecursively()
+        }
+        E2eDocumentProvider.clearEntries()
+        Dispatchers.resetMain()
+    }
+
+    private fun registerSafDocument(
+        docId: String,
+        fileName: String,
+        mimeType: String,
+        content: ByteArray
+    ): Uri {
+        val uri = Uri.parse("content://${E2eDocumentProvider.AUTHORITY}/items/$docId")
+        E2eDocumentProvider.register(uri, fileName, mimeType, content.size.toLong())
+        Shadows.shadowOf(context.contentResolver)
+            .registerInputStream(uri, ByteArrayInputStream(content))
+        return uri
+    }
+
+    @Test
+    fun fullVaultLifecycleUnlockImportSearchOpenLockAndReopen() = runTest(testDispatcher) {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).create().get()
+        assertTrue(
+            "MainActivity window must enforce FLAG_SECURE",
+            (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+        )
+        assertEquals(0, context.applicationInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP)
+
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        viewModel.onAuthenticationSucceeded()
+        assertTrue(viewModel.uiState.value.isUnlocked)
+
+        val taxBytes = "Annual Tax Summary 2026 — Confidential".toByteArray(Charsets.UTF_8)
+        val passportBytes = "Passport-Image-Binary".toByteArray(Charsets.UTF_8)
+
+        viewModel.importDocument(registerSafDocument("1", "Tax_2026.txt", "text/plain", taxBytes))
+        viewModel.importDocument(registerSafDocument("2", "Passport.pdf", "application/pdf", passportBytes))
+        assertEquals(2, viewModel.uiState.value.files.size)
+
+        viewModel.updateSearchQuery("tax")
+        val filtered = viewModel.uiState.value.filteredFiles
+        assertEquals(1, filtered.size)
+        val taxEntity = filtered.single()
+
+        viewModel.requestOpenDocument(taxEntity.id)
+        val openUri = viewModel.uiState.value.pendingViewUri
+        assertNotNull(openUri)
+        assertEquals("text/plain", viewModel.uiState.value.pendingViewMimeType)
+
+        val tempFile = File(File(tempDecryptedDir, taxEntity.id), "Tax_2026.txt")
+        assertTrue(tempFile.exists())
+        assertArrayEquals(taxBytes, tempFile.readBytes())
+        viewModel.consumePendingViewIntent()
+
+        // Lock wipes decrypted_temp while keeping encrypted .dat blobs intact
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(File(vaultBlobsDir, taxEntity.encryptedFileName).exists())
+
+        // Re-unlock and reopen cleanly
+        viewModel.onAuthenticationSucceeded()
+        viewModel.requestOpenDocument(taxEntity.id)
+        assertNotNull(viewModel.uiState.value.pendingViewUri)
+        assertArrayEquals(taxBytes, File(File(tempDecryptedDir, taxEntity.id), "Tax_2026.txt").readBytes())
+    }
+
+    @Test
+    fun duplicateFilenameImportsRemainIsolatedAndIndependentlyDeletable() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        val firstContent = "Bank Statement January 2026".toByteArray(Charsets.UTF_8)
+        val secondContent = "Bank Statement February 2026 — Updated".toByteArray(Charsets.UTF_8)
+
+        viewModel.importDocument(registerSafDocument("dup-a", "Statement.pdf", "application/pdf", firstContent))
+        viewModel.importDocument(registerSafDocument("dup-b", "Statement.pdf", "application/pdf", secondContent))
+
+        val files = viewModel.uiState.value.files
+        assertEquals(2, files.size)
+        val first = files.first { it.fileSizeBytes == firstContent.size.toLong() }
+        val second = files.first { it.fileSizeBytes == secondContent.size.toLong() }
+
+        assertNotEquals(first.id, second.id)
+        assertNotEquals(first.encryptedFileName, second.encryptedFileName)
+        assertTrue(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
+
+        // Open both duplicate-named files simultaneously without collision
+        viewModel.requestOpenDocument(first.id)
+        viewModel.consumePendingViewIntent()
+        viewModel.requestOpenDocument(second.id)
+        viewModel.consumePendingViewIntent()
+
+        val firstTemp = File(File(tempDecryptedDir, first.id), "Statement.pdf")
+        val secondTemp = File(File(tempDecryptedDir, second.id), "Statement.pdf")
+        assertArrayEquals(firstContent, firstTemp.readBytes())
+        assertArrayEquals(secondContent, secondTemp.readBytes())
+
+        // Delete first copy; second copy's DB row, .dat blob, and temp file remain untouched
+        viewModel.deleteDocument(first.id)
+        assertEquals(listOf(second.id), viewModel.uiState.value.files.map { it.id })
+        assertFalse(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertFalse(firstTemp.exists())
+        assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
+        assertArrayEquals(secondContent, secondTemp.readBytes())
+    }
+
+    @Test
+    fun emptyFileImportAndRoundTripSucceedsCleanly() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        val emptyUri = registerSafDocument("empty-1", "Empty_Marker.txt", "text/plain", ByteArray(0))
+
+        viewModel.importDocument(emptyUri)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        val stored = viewModel.uiState.value.files.single()
+        assertEquals(0L, stored.fileSizeBytes)
+
+        val blobFile = File(vaultBlobsDir, stored.encryptedFileName)
+        assertTrue(blobFile.exists())
+        assertTrue("Encrypted 0-byte payload still requires header + 16-byte GCM tag", blobFile.length() >= 30L)
+
+        viewModel.requestOpenDocument(stored.id)
+        assertNull(viewModel.uiState.value.errorMessage)
+        assertNotNull(viewModel.uiState.value.pendingViewUri)
+
+        val decryptedFile = File(File(tempDecryptedDir, stored.id), "Empty_Marker.txt")
+        assertTrue(decryptedFile.exists())
+        assertEquals(0L, decryptedFile.length())
+    }
+
+    @Test
+    fun corruptedBlobEndToEndFailsWithoutLeavingPlaintextTempFile() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        val payload = "Tamper-protected sensitive contract".toByteArray(Charsets.UTF_8)
+        viewModel.importDocument(registerSafDocument("tamper-1", "Deed.pdf", "application/pdf", payload))
+
+        val stored = viewModel.uiState.value.files.single()
+        val blobFile = File(vaultBlobsDir, stored.encryptedFileName)
+        val corrupted = blobFile.readBytes()
+        val index = CryptoEngine.HEADER_SIZE_BYTES + 3
+        corrupted[index] = (corrupted[index].toInt() xor 0x7F).toByte()
+        blobFile.writeBytes(corrupted)
+
+        viewModel.requestOpenDocument(stored.id)
+
+        assertNull(viewModel.uiState.value.pendingViewUri)
+        assertNotNull("Corrupted blob must surface an error message", viewModel.uiState.value.errorMessage)
+        assertTrue("No partial plaintext temp file may remain", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+    }
+
+    @Test
+    fun rapidLockUnlockCyclesLeaveCleanState() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        val bytes = "Cycle test payload".toByteArray(Charsets.UTF_8)
+        viewModel.importDocument(registerSafDocument("cycle-1", "Cycle.txt", "text/plain", bytes))
+        val stored = viewModel.uiState.value.files.single()
+
+        repeat(5) {
+            if (!viewModel.uiState.value.isUnlocked) {
+                viewModel.onAuthenticationSucceeded()
+            }
+            viewModel.requestOpenDocument(stored.id)
+            assertNotNull(viewModel.uiState.value.pendingViewUri)
+            viewModel.consumePendingViewIntent()
+
+            viewModel.lockVault()
+            assertFalse(viewModel.uiState.value.isUnlocked)
+            assertFalse(viewModel.uiState.value.isImporting)
+            assertNull(viewModel.uiState.value.pendingViewUri)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
+        }
+    }
+
+    @Test
+    fun manifestAndFileProviderSecurityInvariantsHold() {
+        assertEquals(
+            "allowBackup must be disabled in AndroidManifest.xml",
+            0,
+            context.applicationInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP
+        )
+
+        val providerInfo = context.packageManager.resolveContentProvider(
+            "${context.packageName}.fileprovider",
+            PackageManager.GET_META_DATA
+        )
+        assertNotNull("Scoped FileProvider must be registered", providerInfo)
+        assertEquals(FileProvider::class.java.name, providerInfo?.name)
+        assertFalse("FileProvider must not be exported", providerInfo?.exported ?: true)
+        assertTrue("FileProvider must allow temporary URI grants", providerInfo?.grantUriPermissions ?: false)
+
+        val packageInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        val requested = packageInfo.requestedPermissions?.toSet().orEmpty()
+        assertFalse(requested.contains(Manifest.permission.READ_EXTERNAL_STORAGE))
+        assertFalse(requested.contains(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+        assertFalse(requested.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+    }
+
+    class E2eDocumentProvider : ContentProvider() {
+        private data class Entry(val name: String, val mimeType: String, val size: Long)
+
+        override fun onCreate(): Boolean = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor? {
+            val entry = entries[uri.toString()] ?: return null
+            val cols = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            val cursor = MatrixCursor(cols)
+            val row = cols.map { col ->
+                when (col) {
+                    OpenableColumns.DISPLAY_NAME -> entry.name
+                    OpenableColumns.SIZE -> entry.size
+                    else -> null
+                }
+            }
+            cursor.addRow(row)
+            return cursor
+        }
+
+        override fun getType(uri: Uri): String? = entries[uri.toString()]?.mimeType
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?
+        ): Int = 0
+
+        companion object {
+            const val AUTHORITY = "com.cactus.goponbox.e2edocs"
+            private val entries = mutableMapOf<String, Entry>()
+
+            fun register(uri: Uri, name: String, mimeType: String, size: Long) {
+                entries[uri.toString()] = Entry(name, mimeType, size)
+            }
+
+            fun clearEntries() {
+                entries.clear()
+            }
+        }
+    }
+}
+

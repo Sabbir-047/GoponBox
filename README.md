@@ -90,7 +90,7 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 
 ---
 
-## 5. 6-Layer Incremental Roadmap
+## 5. Incremental Roadmap (Release-Ready)
 
 | Layer | Milestone | Status | Documentation |
 | :---: | :--- | :---: | :--- |
@@ -99,7 +99,8 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 | **Layer 2** | Room Metadata DB | `[x] Completed & Merged` | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
 | **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed & Merged` | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
 | **Layer 4** | SAF, Private Storage & Biometric Gate | `[x] Completed & Merged` | [`docs/LAYER_4.md`](docs/LAYER_4.md) |
-| **Layer 5** | MVVM & Jetpack Compose UI | `[x] Completed` *(on `layer-5/mvvm-compose-ui`)* | [`docs/LAYER_5.md`](docs/LAYER_5.md) |
+| **Layer 5** | MVVM & Jetpack Compose UI | `[x] Completed & Merged` | [`docs/LAYER_5.md`](docs/LAYER_5.md) |
+| **Layer 6** | End-to-End Hardening & Release Verification | `[x] Completed` *(on `layer-6/e2e-hardening-release`)* | [`docs/LAYER_6.md`](docs/LAYER_6.md) |
 
 > **Planning & Tracking:** See [`PLAN.md`](PLAN.md) for the master architectural specification and [`PROGRESS.md`](PROGRESS.md) for the live milestone log.
 

@@ -1,6 +1,6 @@
 # গোপনবক্স (GoponBox) — Project Progress Tracker
 
-> **Current Active Step:** Layer 5 Completed & Verified on `layer-5/mvvm-compose-ui` (awaiting merge approval into `main`) — Next: **Layer 6: End-to-End Hardening & Final Release Verification**.
+> **Current Active Step:** Layer 6 Completed & Verified on `layer-6/e2e-hardening-release` (awaiting merge approval into `main`) — Release-ready across all layers (`30/30` tests + Debug/R8 Release builds passing).
 
 ---
 
@@ -13,11 +13,12 @@
 | **Layer 2** | Room Metadata DB | `[x] Completed & Merged` | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
 | **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed & Merged` | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
 | **Layer 4** | SAF, Private Storage & Biometric Gate | `[x] Completed & Merged` | [`docs/LAYER_4.md`](docs/LAYER_4.md) |
-| **Layer 5** | MVVM & Jetpack Compose UI | `[x] Completed` *(on `layer-5/mvvm-compose-ui`)* | [`docs/LAYER_5.md`](docs/LAYER_5.md) |
+| **Layer 5** | MVVM & Jetpack Compose UI | `[x] Completed & Merged` | [`docs/LAYER_5.md`](docs/LAYER_5.md) |
+| **Layer 6** | End-to-End Hardening & Release Verification | `[x] Completed` *(on `layer-6/e2e-hardening-release`)* | [`docs/LAYER_6.md`](docs/LAYER_6.md) |
 
 **Legend:** `[ ] Pending` | `[~] In Progress` | `[x] Completed`
 
-> **Branching & Git Workflow:** One branch per layer (`layer-0/env-setup` through `layer-5/mvvm-compose-ui`), keeping 2–3 realistic commits per layer branch. Merges into `main` and pushes require explicit approval.
+> **Branching & Git Workflow:** One branch per layer (`layer-0/env-setup` through `layer-6/e2e-hardening-release`), keeping 2–3 realistic commits per layer branch. Merges into `main` and pushes require explicit approval.
 
 ---
 
@@ -32,4 +33,5 @@
 | **2026-11-26** | Layer 2 Completed & Verified on `layer-2/room-metadata-db` | Implemented `VaultFileEntity`, `VaultDao`, and double-checked locking `VaultDatabase` (`vault.db`); added Robolectric + in-memory Room `VaultDatabaseTest` (6/6 tests passing); created `scripts/run_tests.sh` verifying `testDebugUnitTest --info`, `assembleDebug`, and KSP-generated `VaultDatabase_Impl.kt`; documented schema and test results in `docs/LAYER_2.md`. Merged into `main` (`9793f69`). |
 | **2026-11-26** | Layer 3 Completed & Verified on `layer-3/keystore-aes-gcm` | Implemented `KeystoreManager` (`AndroidKeyStore`, 256-bit AES-GCM with `setRandomizedEncryptionRequired(true)`) and `CryptoEngine` (8 KB chunked stream I/O with version/IV header framing and GCM tamper detection); added `CryptoEngineTest` (6/6 passing) and updated `scripts/run_tests.sh` (12/12 total unit tests + `assembleDebug` passing); documented in `docs/LAYER_3.md`. Merged into `main` (`e6ad843`). |
 | **2026-11-26** | Layer 4 Completed & Verified on `layer-4/saf-storage-biometric` | Implemented `VaultRepository` (zero-permission SAF `ContentResolver` ingestion, `filesDir/vault_blobs` `.dat` storage, `cacheDir/decrypted_temp` `FileProvider` decryption, and cleanup helpers) and `BiometricAuthManager` (`BIOMETRIC_STRONG` / `DEVICE_CREDENTIAL` wrapper); added `VaultRepositoryTest` (6/6 passing) and updated `scripts/run_tests.sh` (18/18 total unit tests + `assembleDebug` passing); documented in `docs/LAYER_4.md`. Merged into `main` (`5a2b590`). |
-| **2026-11-27** | Layer 5 Completed & Verified on `layer-5/mvvm-compose-ui` | Implemented `VaultUiState`, `VaultViewModel`, dark-themed Material 3 `VaultScreen` (biometric gate, search, document cards, delete dialog, SAF import FAB), and `MainActivity` (`FragmentActivity`, `FLAG_SECURE`, `ACTION_VIEW`, `onStop()` lock & cache wipe); added `VaultViewModelTest` (6/6 passing) and updated `scripts/run_tests.sh` (24/24 total unit tests + `assembleDebug` passing); documented in `docs/LAYER_5.md`. |
+| **2026-11-27** | Layer 5 Completed & Verified on `layer-5/mvvm-compose-ui` | Implemented `VaultUiState`, `VaultViewModel`, dark-themed Material 3 `VaultScreen` (biometric gate, search, document cards, delete dialog, SAF import FAB), and `MainActivity` (`FragmentActivity`, `FLAG_SECURE`, `ACTION_VIEW`, `onStop()` lock & cache wipe); added `VaultViewModelTest` (6/6 passing) and updated `scripts/run_tests.sh` (24/24 total unit tests + `assembleDebug` passing); documented in `docs/LAYER_5.md`. Merged into `main` (`72c17e8`). |
+| **2026-11-27** | Layer 6 Completed & Verified on `layer-6/e2e-hardening-release` | Hardened duplicate-filename temp isolation (`cache/decrypted_temp/<id>/<name>`), `lockVault()` state reset, and R8 release minification/shrinking (`app/proguard-rules.pro` + `assembleRelease`); added `VaultEndToEndTest` (6/6 passing) and updated `scripts/run_tests.sh` (30/30 total unit tests + `assembleDebug` passing); documented release verification in `docs/LAYER_6.md`. |

@@ -40,12 +40,13 @@ fi
 echo "[PASS] Found KSP-generated implementation: $GENERATED_IMPL"
 
 echo ""
-echo "[4/4] Verifying XML test reports (VaultDatabaseTest, CryptoEngineTest, VaultRepositoryTest & VaultViewModelTest)..."
+echo "[4/4] Verifying XML test reports (VaultDatabaseTest, CryptoEngineTest, VaultRepositoryTest, VaultViewModelTest & VaultEndToEndTest)..."
 for suite in \
     "com.cactus.goponbox.data.db.VaultDatabaseTest" \
     "com.cactus.goponbox.security.CryptoEngineTest" \
     "com.cactus.goponbox.data.repository.VaultRepositoryTest" \
-    "com.cactus.goponbox.ui.VaultViewModelTest"; do
+    "com.cactus.goponbox.ui.VaultViewModelTest" \
+    "com.cactus.goponbox.e2e.VaultEndToEndTest"; do
     REPORT="app/build/test-results/testDebugUnitTest/TEST-${suite}.xml"
     if [ ! -f "$REPORT" ]; then
         echo "[ERROR] Missing test report: $REPORT" >&2
