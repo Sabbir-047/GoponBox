@@ -69,9 +69,9 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 | :--- | :--- | :--- | :---: |
 | **Screenshots, Screen Casting & Recents Previews** | `SurfaceFlinger` secure window buffer | `WindowManager.LayoutParams.FLAG_SECURE` in `MainActivity.onCreate()` | `[x] Active` |
 | **Unencrypted Cloud / ADB Backups** | OS Backup Agent opt-out | `android:allowBackup="false"` & `android:fullBackupContent="false"` | `[x] Active` |
-| **Key Extraction from App Memory** | Hardware Trusted Execution Environment | Android Keystore (`AndroidKeyStore`) with `AES-256-GCM` & `CryptoObject` | `[ ] Layer 3–4` |
+| **Key Extraction from App Memory** | Hardware Trusted Execution Environment | Android Keystore (`AndroidKeyStore`) with `AES-256-GCM` | `[x] Active` |
 | **Unauthorized URI / Sandbox Leakage** | Scoped `FileProvider` path restriction | `file_paths.xml` exposes **only** `<cache-path name="decrypted_temp" path="decrypted_temp/" />` | `[x] Active` |
-| **Broad Shared-Storage Exposure** | Zero-Permission SAF Stream Ingestion | `ActivityResultContracts.OpenDocument` + `ContentResolver` on `Dispatchers.IO` | `[ ] Layer 4` |
+| **Broad Shared-Storage Exposure** | Zero-Permission SAF Stream Ingestion | `VaultRepository` + `ContentResolver` on `Dispatchers.IO` | `[x] Active` |
 
 ---
 
@@ -97,8 +97,8 @@ Most consumer "file locker" apps merely hide files behind a PIN screen or rename
 | **Layer 0** | Environment & Bash Setup | `[x] Completed & Merged` | [`docs/LAYER_0.md`](docs/LAYER_0.md) |
 | **Layer 1** | Gradle & OS Security Skeleton | `[x] Completed & Merged` | [`docs/LAYER_1.md`](docs/LAYER_1.md) |
 | **Layer 2** | Room Metadata DB | `[x] Completed & Merged` | [`docs/LAYER_2.md`](docs/LAYER_2.md) |
-| **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed` *(on `layer-3/keystore-aes-gcm`)* | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
-| **Layer 4** | SAF, Private Storage & Biometric Gate | `[ ] Upcoming` | `docs/LAYER_4.md` *(planned)* |
+| **Layer 3** | Keystore & AES-256-GCM Engine | `[x] Completed & Merged` | [`docs/LAYER_3.md`](docs/LAYER_3.md) |
+| **Layer 4** | SAF, Private Storage & Biometric Gate | `[x] Completed` *(on `layer-4/saf-storage-biometric`)* | [`docs/LAYER_4.md`](docs/LAYER_4.md) |
 | **Layer 5** | MVVM & Jetpack Compose UI | `[ ] Upcoming` | `docs/LAYER_5.md` *(planned)* |
 
 > **Planning & Tracking:** See [`PLAN.md`](PLAN.md) for the master architectural specification and [`PROGRESS.md`](PROGRESS.md) for the live milestone log.

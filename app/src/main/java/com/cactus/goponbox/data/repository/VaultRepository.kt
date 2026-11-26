@@ -23,12 +23,20 @@ import kotlinx.coroutines.withContext
  * stream encryption into app-private storage, ephemeral cache decryption via `FileProvider`,
  * and Room metadata persistence.
  */
-class VaultRepository(
+class VaultRepository internal constructor(
     context: Context,
     private val vaultDao: VaultDao,
     private val cryptoEngine: CryptoEngine = CryptoEngine(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val fileUriResolver: ((File) -> Uri)? = null
 ) {
+
+    constructor(
+        context: Context,
+        vaultDao: VaultDao,
+        cryptoEngine: CryptoEngine = CryptoEngine(),
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(context, vaultDao, cryptoEngine, ioDispatcher, null)
 
     private val appContext: Context = context.applicationContext
     private val vaultBlobsDir: File = File(appContext.filesDir, VAULT_BLOBS_DIR)
@@ -127,7 +135,8 @@ class VaultRepository(
             }
 
             val providerAuthority = "${appContext.packageName}.fileprovider"
-            val contentUri = FileProvider.getUriForFile(appContext, providerAuthority, destination)
+            val contentUri = fileUriResolver?.invoke(destination)
+                ?: FileProvider.getUriForFile(appContext, providerAuthority, destination)
             Result.success(contentUri)
         } catch (t: Throwable) {
             tempFile?.let { runCatching { if (it.exists()) it.delete() } }
@@ -252,3 +261,4 @@ class VaultRepository(
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
     }
 }
+
