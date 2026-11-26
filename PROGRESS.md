@@ -1,0 +1,29 @@
+# গোপনবক্স (GoponBox) — Project Progress Tracker
+
+> **Current Active Step:** Layer 0 Completed — Ready to begin **Layer 1: Gradle & OS Security Skeleton** (awaiting user confirmation).
+
+---
+
+## Layer Status Overview
+
+| Layer | Title | Status | Documentation |
+| :---: | :--- | :---: | :--- |
+| **Layer 0** | Environment & Bash Setup | `[x] Completed` | [`docs/LAYER_0.md`](docs/LAYER_0.md) |
+| **Layer 1** | Gradle & OS Security Skeleton | `[ ] Pending` | `docs/LAYER_1.md` *(planned)* |
+| **Layer 2** | Room Metadata DB | `[ ] Pending` | `docs/LAYER_2.md` *(planned)* |
+| **Layer 3** | Keystore & AES-256-GCM Engine | `[ ] Pending` | `docs/LAYER_3.md` *(planned)* |
+| **Layer 4** | SAF, Private Storage & Biometric Gate | `[ ] Pending` | `docs/LAYER_4.md` *(planned)* |
+| **Layer 5** | MVVM & Jetpack Compose UI | `[ ] Pending` | `docs/LAYER_5.md` *(planned)* |
+
+**Legend:** `[ ] Pending` | `[~] In Progress` | `[x] Completed`
+
+> **Branching & Git Workflow:** One branch per layer (`layer-0/env-setup` through `layer-5/mvvm-compose-ui`), keeping 2–3 realistic commits per layer branch. Merges into `main` and pushes require explicit approval.
+
+---
+
+## Chronological Activity Log
+
+| Date | Milestone / Action | Details |
+| :--- | :--- | :--- |
+| **2026-11-26** | Repository & Documentation Foundation Initialized | Initialized local Git repository on `main`, configured `origin` (`https://github.com/Sabbir-047/GoponBox.git`), created `.gitignore`, authored `PLAN.md`, created `PROGRESS.md`, created `docs/LAYER_0.md`, and added `scripts/check_env.sh`. |
+| **2026-11-26** | Layer 0 Completed (Windows Android Toolchain & Environment Setup) | Installed Microsoft OpenJDK 17 (`17.0.21.1+2-LTS`), downloaded Google Android Command-Line Tools (`15859902`), accepted SDK licenses, installed `platform-tools` (`37.0.3`), `platforms;android-35` (rev `2`), and `build-tools;35.0.0`, configured permanent User env vars (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `Path`), updated `scripts/check_env.sh` for `sdkmanager.bat` compatibility, and verified `6 passed, 0 missing` (`exit 0`). |
