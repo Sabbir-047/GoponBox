@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Expose ONLY ephemeral decrypted temp previews via FileProvider; never expose getFilesDir() -->
+    <cache-path
+        name="decrypted_temp"
+        path="decrypted_temp/" />
+</paths>
+
