@@ -121,8 +121,13 @@ class VaultRepository internal constructor(
             }
 
             val safeName = sanitizeFileName(entity.originalName)
-            val destination = File(tempDecryptedDir, safeName)
-            val canonicalParent = tempDecryptedDir.canonicalPath + File.separator
+            val itemTempDir = File(tempDecryptedDir, entity.id)
+            if (!itemTempDir.exists() && !itemTempDir.mkdirs()) {
+                throw IllegalStateException("Failed to create item temp directory.")
+            }
+
+            val destination = File(itemTempDir, safeName)
+            val canonicalParent = itemTempDir.canonicalPath + File.separator
             if (!destination.canonicalPath.startsWith(canonicalParent)) {
                 throw SecurityException("Resolved temp path escaped decrypted_temp directory.")
             }
@@ -139,7 +144,16 @@ class VaultRepository internal constructor(
                 ?: FileProvider.getUriForFile(appContext, providerAuthority, destination)
             Result.success(contentUri)
         } catch (t: Throwable) {
-            tempFile?.let { runCatching { if (it.exists()) it.delete() } }
+            tempFile?.let { file ->
+                runCatching {
+                    if (file.exists()) file.delete()
+                    file.parentFile?.let { parent ->
+                        if (parent != tempDecryptedDir && parent.listFiles()?.isEmpty() == true) {
+                            parent.delete()
+                        }
+                    }
+                }
+            }
             if (t is CancellationException) throw t
             Result.failure(t)
         }
@@ -157,14 +171,18 @@ class VaultRepository internal constructor(
                 if (blobFile.exists()) {
                     blobFile.delete()
                 }
-                val tempFile = File(tempDecryptedDir, sanitizeFileName(entity.originalName))
-                if (tempFile.exists()) {
-                    tempFile.delete()
+                val itemTempDir = File(tempDecryptedDir, entity.id)
+                if (itemTempDir.exists()) {
+                    itemTempDir.deleteRecursively()
                 }
             } else {
                 val fallbackBlob = File(vaultBlobsDir, "$fileId.dat")
                 if (fallbackBlob.exists()) {
                     fallbackBlob.delete()
+                }
+                val fallbackTempDir = File(tempDecryptedDir, fileId)
+                if (fallbackTempDir.exists()) {
+                    fallbackTempDir.deleteRecursively()
                 }
             }
 

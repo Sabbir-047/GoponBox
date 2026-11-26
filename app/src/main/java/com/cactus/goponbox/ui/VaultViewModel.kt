@@ -83,6 +83,7 @@ class VaultViewModel(
         _uiState.update {
             it.copy(
                 isUnlocked = false,
+                isImporting = false,
                 activeFileId = null,
                 pendingViewUri = null,
                 pendingViewMimeType = null
