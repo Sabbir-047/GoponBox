@@ -26,8 +26,10 @@ import com.cactus.goponbox.MainActivity
 import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.VaultViewModel
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -67,10 +69,12 @@ class VaultEndToEndTest {
     private lateinit var context: Context
     private lateinit var database: VaultDatabase
     private lateinit var repository: VaultRepository
+    private lateinit var pinSecurityManager: PinSecurityManager
     private lateinit var viewModelStore: ViewModelStore
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
+    private var fakeNowMs: Long = 3_000_000L
 
     private fun generateTestKey(): SecretKey {
         val generator = KeyGenerator.getInstance("AES")
@@ -97,7 +101,8 @@ class VaultEndToEndTest {
             .build()
 
         val testKey = generateTestKey()
-        val cryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { testKey }))
+        val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
+        val cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -106,10 +111,23 @@ class VaultEndToEndTest {
             fileUriResolver = { file -> Uri.fromFile(file) }
         )
 
+        File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        fakeNowMs = 3_000_000L
+        pinSecurityManager = PinSecurityManager(
+            context = context,
+            keystoreManager = keystoreManager,
+            clockMs = { fakeNowMs }
+        )
+
         viewModelStore = ViewModelStore()
         viewModel = ViewModelProvider(
             viewModelStore,
-            VaultViewModel.provideFactory(repository)
+            VaultViewModel.provideFactory(
+                repository = repository,
+                biometricAuthManager = BiometricAuthManager(),
+                pinSecurityManager = pinSecurityManager,
+                ioDispatcher = testDispatcher
+            )
         )[VaultViewModel::class.java]
     }
 
@@ -127,6 +145,7 @@ class VaultEndToEndTest {
         if (::tempDecryptedDir.isInitialized) {
             tempDecryptedDir.deleteRecursively()
         }
+        File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
         E2eDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -529,6 +548,79 @@ class VaultEndToEndTest {
                 com.cactus.goponbox.ui.VaultViewModel.MANUAL_DELETE_STATUS,
                 activityViewModel.uiState.value.statusMessage
             )
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun customPinSetupUnlockCooldownAndRemovalEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activityViewModel = controller.get().viewModel
+
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activityViewModel.uiState.value.isPinConfigured)
+
+            // Unlock with biometric authentication and set custom 6-digit PIN.
+            activityViewModel.onAuthenticationSucceeded(openPinSettings = true)
+            assertTrue(activityViewModel.uiState.value.openPinSettingsRequested)
+            activityViewModel.consumeOpenPinSettingsRequest()
+            activityViewModel.setVaultPin("864209", "864209")
+            assertTrue(activityViewModel.uiState.value.isPinConfigured)
+
+            // Import a document inside the vault.
+            val payload = "PIN-protected document bytes".toByteArray(Charsets.UTF_8)
+            val sourceUri = registerSafDocument("pin-doc-1", "Tax_Return.pdf", "application/pdf", payload)
+            activityViewModel.importDocument(sourceUri)
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+
+            // Backgrounding MainActivity locks the vault and resets any transient PIN state.
+            controller.pause().stop()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activityViewModel.uiState.value.isPinEntryMode)
+            assertEquals("", activityViewModel.uiState.value.enteredPin)
+
+            // Resume on lock screen, unlock cleanly with the configured custom PIN.
+            controller.restart().start().resume()
+            activityViewModel.togglePinEntryMode(true)
+            assertTrue(activityViewModel.uiState.value.isPinEntryMode)
+            "864209".forEach(activityViewModel::onPinDigitEntered)
+            activityViewModel.submitEnteredPin()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+
+            // Lock again, exhaust 5 wrong PIN attempts to verify cooldown blocks even valid PIN.
+            activityViewModel.lockVault()
+            activityViewModel.togglePinEntryMode(true)
+            repeat(5) { attempt ->
+                activityViewModel.unlockWithPin("00000$attempt")
+            }
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertEquals(5, activityViewModel.uiState.value.pinFailedAttempts)
+            assertTrue(activityViewModel.uiState.value.pinCooldownRemainingSeconds > 0)
+
+            // Even the valid PIN cannot unlock during cooldown.
+            activityViewModel.unlockWithPin("864209")
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+
+            // Advancing clock past cooldown allows valid PIN unlock and clears attempts, then remove PIN.
+            fakeNowMs += PinSecurityManager.COOLDOWN_DURATION_MS
+            activityViewModel.unlockWithPin("864209")
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertEquals(0, activityViewModel.uiState.value.pinFailedAttempts)
+
+            activityViewModel.removeVaultPin()
+            assertFalse(activityViewModel.uiState.value.isPinConfigured)
+            assertFalse(pinSecurityManager.isPinConfigured())
 
             controller.pause().stop().destroy()
         } finally {

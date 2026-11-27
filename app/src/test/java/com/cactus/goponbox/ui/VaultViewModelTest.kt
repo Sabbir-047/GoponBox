@@ -13,8 +13,10 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.PinSecurityManager
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.Executor
@@ -51,10 +53,12 @@ class VaultViewModelTest {
     private lateinit var context: Context
     private lateinit var database: VaultDatabase
     private lateinit var repository: VaultRepository
+    private lateinit var pinSecurityManager: PinSecurityManager
     private lateinit var viewModelStore: ViewModelStore
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
+    private var fakeNowMs: Long = 2_000_000L
 
     private fun generateTestKey(): SecretKey {
         val generator = KeyGenerator.getInstance("AES")
@@ -81,7 +85,8 @@ class VaultViewModelTest {
             .build()
 
         val testKey = generateTestKey()
-        val cryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { testKey }))
+        val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
+        val cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -90,10 +95,23 @@ class VaultViewModelTest {
             fileUriResolver = { file -> Uri.fromFile(file) }
         )
 
+        File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        fakeNowMs = 2_000_000L
+        pinSecurityManager = PinSecurityManager(
+            context = context,
+            keystoreManager = keystoreManager,
+            clockMs = { fakeNowMs }
+        )
+
         viewModelStore = ViewModelStore()
         viewModel = ViewModelProvider(
             viewModelStore,
-            VaultViewModel.provideFactory(repository)
+            VaultViewModel.provideFactory(
+                repository = repository,
+                biometricAuthManager = BiometricAuthManager(),
+                pinSecurityManager = pinSecurityManager,
+                ioDispatcher = testDispatcher
+            )
         )[VaultViewModel::class.java]
     }
 
@@ -111,6 +129,7 @@ class VaultViewModelTest {
         if (::tempDecryptedDir.isInitialized) {
             tempDecryptedDir.deleteRecursively()
         }
+        File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
         TestDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -244,6 +263,94 @@ class VaultViewModelTest {
 
         assertTrue(viewModel.uiState.value.files.isEmpty())
         assertFalse(File(vaultBlobsDir, stored.encryptedFileName).exists())
+    }
+
+    @Test
+    fun setUpdateUnlockWithPinAndRemovePinLifecycle() = runTest(testDispatcher) {
+        assertFalse(viewModel.uiState.value.isPinConfigured)
+
+        // Setting or removing a PIN while locked must be blocked cleanly.
+        viewModel.setVaultPin("1234", "1234")
+        assertFalse(viewModel.uiState.value.isPinConfigured)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("2580", "2580")
+        assertTrue(viewModel.uiState.value.isPinConfigured)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // Update PIN while unlocked.
+        viewModel.setVaultPin("654321", "654321")
+        assertEquals("Custom vault PIN updated.", viewModel.uiState.value.statusMessage)
+
+        // Lock vault and unlock via PIN keypad input helpers.
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isPinConfigured)
+
+        viewModel.togglePinEntryMode(true)
+        assertTrue(viewModel.uiState.value.isPinEntryMode)
+        "654320".forEach(viewModel::onPinDigitEntered)
+        viewModel.onPinBackspace()
+        viewModel.onPinDigitEntered('1')
+        assertEquals("654321", viewModel.uiState.value.enteredPin)
+
+        viewModel.submitEnteredPin()
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertEquals("", viewModel.uiState.value.enteredPin)
+        assertFalse(viewModel.uiState.value.isPinEntryMode)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // Remove PIN while unlocked and verify togglePinEntryMode rejects unconfigured PIN.
+        viewModel.removeVaultPin()
+        assertFalse(viewModel.uiState.value.isPinConfigured)
+        viewModel.lockVault()
+        viewModel.togglePinEntryMode(true)
+        assertFalse(viewModel.uiState.value.isPinEntryMode)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun wrongPinAttemptsTriggerCooldownAndLockVaultResetsPinBuffers() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1357", "1357")
+        viewModel.lockVault()
+
+        viewModel.togglePinEntryMode(true)
+        repeat(4) { index ->
+            viewModel.unlockWithPin("999$index")
+            assertFalse(viewModel.uiState.value.isUnlocked)
+            assertEquals(index + 1, viewModel.uiState.value.pinFailedAttempts)
+            assertEquals(0, viewModel.uiState.value.pinCooldownRemainingSeconds)
+        }
+
+        // 5th consecutive wrong PIN enforces cooldown.
+        viewModel.unlockWithPin("0000")
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertEquals(5, viewModel.uiState.value.pinFailedAttempts)
+        assertTrue(viewModel.uiState.value.pinCooldownRemainingSeconds > 0)
+        assertTrue(viewModel.uiState.value.errorMessage?.contains("Wait") == true)
+
+        // Biometric unlock succeeds even during PIN cooldown and clears failure counters.
+        viewModel.onAuthenticationSucceeded()
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertEquals(0, viewModel.uiState.value.pinFailedAttempts)
+        assertEquals(0, viewModel.uiState.value.pinCooldownRemainingSeconds)
+
+        // Partial keypad buffer and error message must clear completely when lockVault() runs.
+        viewModel.lockVault()
+        viewModel.togglePinEntryMode(true)
+        viewModel.onPinDigitEntered('1')
+        viewModel.onPinDigitEntered('3')
+        viewModel.onAuthenticationFailed("Sample lock error")
+        assertEquals("13", viewModel.uiState.value.enteredPin)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isPinEntryMode)
+        assertEquals("", viewModel.uiState.value.enteredPin)
+        assertNull(viewModel.uiState.value.errorMessage)
+        assertFalse(viewModel.uiState.value.openPinSettingsRequested)
     }
 
     class TestDocumentProvider : ContentProvider() {

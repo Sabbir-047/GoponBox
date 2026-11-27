@@ -22,6 +22,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.GoponBoxTheme
 import com.cactus.goponbox.ui.VaultRootScreen
 import com.cactus.goponbox.ui.VaultViewModel
@@ -56,8 +57,15 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    private val pinSecurityManager: PinSecurityManager by lazy {
+        PinSecurityManager(applicationContext)
+    }
+
     internal val viewModel: VaultViewModel by viewModels {
-        viewModelFactoryOverride ?: VaultViewModel.provideFactory(vaultRepository)
+        viewModelFactoryOverride ?: VaultViewModel.provideFactory(
+            repository = vaultRepository,
+            pinSecurityManager = pinSecurityManager
+        )
     }
 
     private val openDocumentLauncher: ActivityResultLauncher<Array<String>> =
@@ -137,6 +145,20 @@ class MainActivity : FragmentActivity() {
                 VaultRootScreen(
                     uiState = uiState,
                     onUnlockClick = { viewModel.authenticate(this@MainActivity) },
+                    onSetPinFromLockClick = {
+                        viewModel.authenticate(
+                            activity = this@MainActivity,
+                            openPinSettingsOnSuccess = true
+                        )
+                    },
+                    onTogglePinEntry = viewModel::togglePinEntryMode,
+                    onPinDigit = viewModel::onPinDigitEntered,
+                    onPinBackspace = viewModel::onPinBackspace,
+                    onPinClear = viewModel::clearEnteredPin,
+                    onPinSubmit = viewModel::submitEnteredPin,
+                    onSetVaultPin = viewModel::setVaultPin,
+                    onRemoveVaultPin = viewModel::removeVaultPin,
+                    onConsumePinSettingsRequest = viewModel::consumeOpenPinSettingsRequest,
                     onLockClick = { viewModel.lockVault() },
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onImportClick = { launchOpenDocumentPicker() },
