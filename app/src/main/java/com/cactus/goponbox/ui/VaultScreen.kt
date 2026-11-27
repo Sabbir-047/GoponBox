@@ -1,6 +1,8 @@
 package com.cactus.goponbox.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +29,6 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,11 +57,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultFileEntity
 import java.util.Locale
 
@@ -99,6 +105,38 @@ fun GoponBoxTheme(content: @Composable () -> Unit) {
         colorScheme = GoponBoxDarkScheme,
         content = content
     )
+}
+
+@Composable
+private fun GoponBoxEmblem(
+    badgeSize: Dp,
+    emblemSize: Dp,
+    shape: Shape,
+    contentDescription: String?,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(badgeSize)
+            .clip(shape)
+            .background(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF0B1F1A), Color(0xFF13382E))
+                )
+            )
+            .border(
+                width = 1.dp,
+                color = Emerald400.copy(alpha = 0.35f),
+                shape = shape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.ic_goponbox_emblem),
+            contentDescription = contentDescription,
+            modifier = Modifier.size(emblemSize)
+        )
+    }
 }
 
 @Composable
@@ -149,20 +187,12 @@ private fun LockedGateScreen(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
-                .size(84.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Shield,
-                contentDescription = "GoponBox Vault Shield",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(44.dp)
-            )
-        }
+        GoponBoxEmblem(
+            badgeSize = 92.dp,
+            emblemSize = 60.dp,
+            shape = CircleShape,
+            contentDescription = "GoponBox Vault Shield"
+        )
 
         Spacer(modifier = Modifier.height(24.dp))
 
@@ -263,17 +293,28 @@ private fun UnlockedVaultScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "গোপনবক্স",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        GoponBoxEmblem(
+                            badgeSize = 36.dp,
+                            emblemSize = 26.dp,
+                            shape = RoundedCornerShape(10.dp),
+                            contentDescription = "GoponBox Emblem"
                         )
-                        Text(
-                            text = "${uiState.files.size} encrypted document${if (uiState.files.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column {
+                            Text(
+                                text = "গোপনবক্স",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${uiState.files.size} encrypted document${if (uiState.files.size == 1) "" else "s"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 actions = {

@@ -11,16 +11,19 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.net.Uri
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.cactus.goponbox.MainActivity
+import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.CryptoEngine
@@ -322,6 +325,17 @@ class VaultEndToEndTest {
         assertFalse(requested.contains(Manifest.permission.READ_EXTERNAL_STORAGE))
         assertFalse(requested.contains(Manifest.permission.WRITE_EXTERNAL_STORAGE))
         assertFalse(requested.contains("android.permission.MANAGE_EXTERNAL_STORAGE"))
+
+        assertEquals(R.mipmap.ic_launcher, context.applicationInfo.icon)
+        val launcherDrawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)
+        val roundLauncherDrawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher_round)
+        assertTrue("Launcher icon must resolve as AdaptiveIconDrawable", launcherDrawable is AdaptiveIconDrawable)
+        assertTrue("Round launcher icon must resolve as AdaptiveIconDrawable", roundLauncherDrawable is AdaptiveIconDrawable)
+        val adaptiveIcon = launcherDrawable as AdaptiveIconDrawable
+        assertNotNull(adaptiveIcon.background)
+        assertNotNull(adaptiveIcon.foreground)
+        assertNotNull(ContextCompat.getDrawable(context, R.drawable.ic_launcher_monochrome))
+        assertNotNull(ContextCompat.getDrawable(context, R.drawable.ic_goponbox_emblem))
     }
 
     @Test
