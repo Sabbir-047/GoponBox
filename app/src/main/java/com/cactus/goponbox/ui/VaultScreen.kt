@@ -1,6 +1,8 @@
 package com.cactus.goponbox.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,24 +12,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +47,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -49,6 +58,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,12 +66,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultFileEntity
+import com.cactus.goponbox.security.PinSecurityManager
 import java.util.Locale
 
 private val Slate950 = Color(0xFF090D16)
@@ -102,13 +120,56 @@ fun GoponBoxTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun GoponBoxEmblem(
+    badgeSize: Dp,
+    emblemSize: Dp,
+    shape: Shape,
+    contentDescription: String?,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .size(badgeSize)
+            .clip(shape)
+            .background(
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF0B1F1A), Color(0xFF13382E))
+                )
+            )
+            .border(
+                width = 1.dp,
+                color = Emerald400.copy(alpha = 0.35f),
+                shape = shape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.ic_goponbox_emblem),
+            contentDescription = contentDescription,
+            modifier = Modifier.size(emblemSize)
+        )
+    }
+}
+
+@Composable
 fun VaultRootScreen(
     uiState: VaultUiState,
     onUnlockClick: () -> Unit,
+    onSetPinFromLockClick: () -> Unit = {},
+    onTogglePinEntry: (Boolean) -> Unit = {},
+    onPinDigit: (Char) -> Unit = {},
+    onPinBackspace: () -> Unit = {},
+    onPinClear: () -> Unit = {},
+    onPinSubmit: () -> Unit = {},
+    onSetVaultPin: (String, String) -> Unit = { _, _ -> },
+    onRemoveVaultPin: () -> Unit = {},
+    onConsumePinSettingsRequest: () -> Unit = {},
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
+    onCloseViewer: () -> Unit = {},
+    onOpenDocumentExternally: (String) -> Unit = {},
     onRestoreDocument: (String) -> Unit = {},
     onDeleteDocument: (String) -> Unit,
     onClearMessages: () -> Unit
@@ -119,50 +180,69 @@ fun VaultRootScreen(
     ) {
         if (!uiState.isUnlocked) {
             LockedGateScreen(
-                errorMessage = uiState.errorMessage,
-                onUnlockClick = onUnlockClick
+                uiState = uiState,
+                onUnlockClick = onUnlockClick,
+                onSetPinFromLockClick = onSetPinFromLockClick,
+                onTogglePinEntry = onTogglePinEntry,
+                onPinDigit = onPinDigit,
+                onPinBackspace = onPinBackspace,
+                onPinClear = onPinClear,
+                onPinSubmit = onPinSubmit
             )
         } else {
-            UnlockedVaultScreen(
-                uiState = uiState,
-                onLockClick = onLockClick,
-                onSearchQueryChange = onSearchQueryChange,
-                onImportClick = onImportClick,
-                onOpenDocument = onOpenDocument,
-                onRestoreDocument = onRestoreDocument,
-                onDeleteDocument = onDeleteDocument,
-                onClearMessages = onClearMessages
-            )
+            val viewerContent = uiState.activeViewerContent
+            if (viewerContent != null) {
+                InAppDocumentViewer(
+                    content = viewerContent,
+                    onClose = onCloseViewer,
+                    onLockVault = onLockClick,
+                    onOpenExternally = onOpenDocumentExternally
+                )
+            } else {
+                UnlockedVaultScreen(
+                    uiState = uiState,
+                    onLockClick = onLockClick,
+                    onSearchQueryChange = onSearchQueryChange,
+                    onImportClick = onImportClick,
+                    onOpenDocument = onOpenDocument,
+                    onRestoreDocument = onRestoreDocument,
+                    onDeleteDocument = onDeleteDocument,
+                    onSetVaultPin = onSetVaultPin,
+                    onRemoveVaultPin = onRemoveVaultPin,
+                    onConsumePinSettingsRequest = onConsumePinSettingsRequest,
+                    onClearMessages = onClearMessages
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun LockedGateScreen(
-    errorMessage: String?,
-    onUnlockClick: () -> Unit
+    uiState: VaultUiState,
+    onUnlockClick: () -> Unit,
+    onSetPinFromLockClick: () -> Unit,
+    onTogglePinEntry: (Boolean) -> Unit,
+    onPinDigit: (Char) -> Unit,
+    onPinBackspace: () -> Unit,
+    onPinClear: () -> Unit,
+    onPinSubmit: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 28.dp),
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 28.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier
-                .size(84.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Shield,
-                contentDescription = "GoponBox Vault Shield",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(44.dp)
-            )
-        }
+        GoponBoxEmblem(
+            badgeSize = 92.dp,
+            emblemSize = 60.dp,
+            shape = CircleShape,
+            contentDescription = "GoponBox Vault Shield"
+        )
 
         Spacer(modifier = Modifier.height(24.dp))
 
@@ -197,6 +277,7 @@ private fun LockedGateScreen(
             )
         }
 
+        val errorMessage = uiState.errorMessage
         if (!errorMessage.isNullOrBlank()) {
             Spacer(modifier = Modifier.height(20.dp))
             Surface(
@@ -214,30 +295,319 @@ private fun LockedGateScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(28.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
-        Button(
-            onClick = onUnlockClick,
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Emerald500,
-                contentColor = Emerald950
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
+        if (uiState.isPinEntryMode && uiState.isPinConfigured) {
+            VaultPinKeypadCard(
+                enteredPinLength = uiState.enteredPin.length,
+                cooldownSeconds = uiState.pinCooldownRemainingSeconds,
+                isVerifying = uiState.isVerifyingPin,
+                onDigit = onPinDigit,
+                onBackspace = onPinBackspace,
+                onClear = onPinClear,
+                onSubmit = onPinSubmit,
+                onSwitchToBiometrics = { onTogglePinEntry(false) }
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = onUnlockClick,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Fingerprint,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Unlock with Biometrics Instead",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        } else {
+            Button(
+                onClick = onUnlockClick,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Emerald500,
+                    contentColor = Emerald950
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Fingerprint,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Unlock with Biometrics",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (uiState.isPinConfigured) {
+                OutlinedButton(
+                    onClick = { onTogglePinEntry(true) },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Pin,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Use Vault PIN",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onSetPinFromLockClick,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Set Vault PIN",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultPinKeypadCard(
+    enteredPinLength: Int,
+    cooldownSeconds: Int,
+    isVerifying: Boolean,
+    onDigit: (Char) -> Unit,
+    onBackspace: () -> Unit,
+    onClear: () -> Unit,
+    onSubmit: () -> Unit,
+    onSwitchToBiometrics: () -> Unit
+) {
+    val keypadEnabled = cooldownSeconds <= 0 && !isVerifying
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Fingerprint,
-                contentDescription = null,
-                modifier = Modifier.size(22.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Enter Vault PIN",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (cooldownSeconds > 0) {
+                            "Cooldown active: ${cooldownSeconds}s"
+                        } else {
+                            "4–6 digit custom vault PIN"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (cooldownSeconds > 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                TextButton(onClick = onSwitchToBiometrics) {
+                    Text("Back")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                repeat(PinSecurityManager.MAX_PIN_LENGTH) { index ->
+                    val filled = index < enteredPinLength
+                    Box(
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (filled) MaterialTheme.colorScheme.primary
+                                else Color.Transparent
+                            )
+                            .border(
+                                width = 1.5.dp,
+                                color = if (filled) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outline,
+                                shape = CircleShape
+                            )
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val rows = listOf(
+                listOf("1", "2", "3"),
+                listOf("4", "5", "6"),
+                listOf("7", "8", "9")
             )
-            Spacer(modifier = Modifier.width(10.dp))
-            Text(
-                text = "Unlock with Biometrics",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                rows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        row.forEach { digit ->
+                            Surface(
+                                onClick = { if (keypadEnabled) onDigit(digit[0]) },
+                                enabled = keypadEnabled,
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = digit,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { if (keypadEnabled) onClear() },
+                        enabled = keypadEnabled && enteredPinLength > 0,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Clear",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { if (keypadEnabled) onDigit('0') },
+                        enabled = keypadEnabled,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "0",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { if (keypadEnabled) onBackspace() },
+                        enabled = keypadEnabled && enteredPinLength > 0,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Backspace,
+                                contentDescription = "Backspace PIN digit",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = onSubmit,
+                enabled = keypadEnabled && enteredPinLength in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Emerald500,
+                    contentColor = Emerald950
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+            ) {
+                if (isVerifying) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Emerald950
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Verifying...", fontWeight = FontWeight.SemiBold)
+                } else {
+                    Text(
+                        text = if (cooldownSeconds > 0) "Wait ${cooldownSeconds}s" else "Unlock with PIN",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
     }
 }
@@ -252,31 +622,68 @@ private fun UnlockedVaultScreen(
     onOpenDocument: (String) -> Unit,
     onRestoreDocument: (String) -> Unit,
     onDeleteDocument: (String) -> Unit,
+    onSetVaultPin: (String, String) -> Unit,
+    onRemoveVaultPin: () -> Unit,
+    onConsumePinSettingsRequest: () -> Unit,
     onClearMessages: () -> Unit
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var showPinSecurityDialog by remember { mutableStateOf(false) }
     val filteredFiles = uiState.filteredFiles
+
+    LaunchedEffect(uiState.openPinSettingsRequested) {
+        if (uiState.openPinSettingsRequested) {
+            showPinSecurityDialog = true
+            onConsumePinSettingsRequest()
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "গোপনবক্স",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        GoponBoxEmblem(
+                            badgeSize = 36.dp,
+                            emblemSize = 26.dp,
+                            shape = RoundedCornerShape(10.dp),
+                            contentDescription = "GoponBox Emblem"
                         )
-                        Text(
-                            text = "${uiState.files.size} encrypted document${if (uiState.files.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Column {
+                            Text(
+                                text = "গোপনবক্স",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${uiState.files.size} encrypted document${if (uiState.files.size == 1) "" else "s"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showPinSecurityDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = if (uiState.isPinConfigured) {
+                                "Manage Vault PIN"
+                            } else {
+                                "Set Vault PIN"
+                            },
+                            tint = if (uiState.isPinConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
                     IconButton(onClick = onLockClick) {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
@@ -507,6 +914,148 @@ private fun UnlockedVaultScreen(
             }
         )
     }
+
+    if (showPinSecurityDialog) {
+        VaultPinSecurityDialog(
+            isPinConfigured = uiState.isPinConfigured,
+            onDismiss = { showPinSecurityDialog = false },
+            onSavePin = { newPin, confirmPin ->
+                onSetVaultPin(newPin, confirmPin)
+                showPinSecurityDialog = false
+            },
+            onRemovePin = {
+                onRemoveVaultPin()
+                showPinSecurityDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun VaultPinSecurityDialog(
+    isPinConfigured: Boolean,
+    onDismiss: () -> Unit,
+    onSavePin: (String, String) -> Unit,
+    onRemovePin: () -> Unit
+) {
+    var newPin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    val clearAndDismiss = {
+        newPin = ""
+        confirmPin = ""
+        localError = null
+        onDismiss()
+    }
+
+    AlertDialog(
+        onDismissRequest = clearAndDismiss,
+        title = {
+            Text(if (isPinConfigured) "Manage Vault PIN" else "Set Custom Vault PIN")
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Text(
+                        text = if (isPinConfigured) {
+                            "PIN Active • PBKDF2 + Keystore AES-256-GCM"
+                        } else {
+                            "Optional 4–6 Digit Vault Unlock PIN"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isPinConfigured) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { input ->
+                        newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                        localError = null
+                    },
+                    label = { Text("New PIN (4–6 digits)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { input ->
+                        confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                        localError = null
+                    },
+                    label = { Text("Confirm PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                localError?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    when {
+                        newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                            localError = "PIN must be 4 to 6 digits."
+                        newPin != confirmPin ->
+                            localError = "PIN entries do not match."
+                        else -> {
+                            val pin = newPin
+                            val confirm = confirmPin
+                            newPin = ""
+                            confirmPin = ""
+                            localError = null
+                            onSavePin(pin, confirm)
+                        }
+                    }
+                }
+            ) {
+                Text(
+                    text = if (isPinConfigured) "Update PIN" else "Save PIN",
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (isPinConfigured) {
+                    TextButton(
+                        onClick = {
+                            newPin = ""
+                            confirmPin = ""
+                            localError = null
+                            onRemovePin()
+                        }
+                    ) {
+                        Text("Remove PIN", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = clearAndDismiss) {
+                    Text("Cancel")
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -518,6 +1067,7 @@ private fun VaultDocumentCard(
     onDeleteClick: () -> Unit
 ) {
     Card(
+        onClick = onOpenClick,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
@@ -588,8 +1138,8 @@ private fun VaultDocumentCard(
             } else {
                 IconButton(onClick = onOpenClick) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = "Decrypt and open ${file.originalName}",
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = "View ${file.originalName} in-app",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
@@ -618,7 +1168,7 @@ private fun shortMimeLabel(mimeType: String): String {
     return if (subtype.length > 10) subtype.take(10) else subtype
 }
 
-private fun formatReadableSize(bytes: Long): String {
+internal fun formatReadableSize(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)

@@ -8,6 +8,13 @@ import com.cactus.goponbox.data.db.VaultFileEntity
  */
 data class VaultUiState(
     val isUnlocked: Boolean = false,
+    val isPinConfigured: Boolean = false,
+    val isPinEntryMode: Boolean = false,
+    val enteredPin: String = "",
+    val pinFailedAttempts: Int = 0,
+    val pinCooldownRemainingSeconds: Int = 0,
+    val isVerifyingPin: Boolean = false,
+    val openPinSettingsRequested: Boolean = false,
     val files: List<VaultFileEntity> = emptyList(),
     val searchQuery: String = "",
     val isImporting: Boolean = false,
@@ -19,7 +26,8 @@ data class VaultUiState(
     val pendingViewMimeType: String? = null,
     val pendingMediaDeleteUri: Uri? = null,
     val pendingMediaDeleteName: String? = null,
-    val pendingRestoreDocument: VaultFileEntity? = null
+    val pendingRestoreDocument: VaultFileEntity? = null,
+    val activeViewerContent: VaultViewerContent? = null
 ) {
     /**
      * Returns [files] filtered case-insensitively by [searchQuery] across name and MIME type.

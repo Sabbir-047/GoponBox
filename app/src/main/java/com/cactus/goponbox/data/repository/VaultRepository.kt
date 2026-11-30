@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -12,6 +13,8 @@ import androidx.core.content.FileProvider
 import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.security.CryptoEngine
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
@@ -32,6 +35,33 @@ data class ImportOutcome(
     val sourceDeleted: Boolean,
     val pendingMediaDeleteUri: Uri? = null
 )
+
+/**
+ * Seekable read-only PDF file descriptor backed by an ephemeral private file under
+ * `cacheDir/viewer_ephemeral`. Closing guarantees immediate descriptor closure and file wipe.
+ */
+class EphemeralPdfSession(
+    val file: File,
+    val descriptor: ParcelFileDescriptor,
+    private val onClose: ((EphemeralPdfSession) -> Unit)? = null
+) : Closeable {
+    override fun close() {
+        onClose?.invoke(this)
+        runCatching { descriptor.close() }
+        runCatching {
+            if (file.exists()) {
+                file.delete()
+            }
+            file.parentFile
+                ?.takeIf { it.name == VaultRepository.VIEWER_EPHEMERAL_DIR }
+                ?.let { dir ->
+                    if (dir.listFiles()?.isEmpty() == true) {
+                        dir.delete()
+                    }
+                }
+        }
+    }
+}
 
 /**
  * Coordinates zero-permission Storage Access Framework (SAF) ingestion, AES-256-GCM
@@ -56,6 +86,8 @@ class VaultRepository internal constructor(
     private val appContext: Context = context.applicationContext
     private val vaultBlobsDir: File = File(appContext.filesDir, VAULT_BLOBS_DIR)
     private val tempDecryptedDir: File = File(appContext.cacheDir, DECRYPTED_TEMP_DIR)
+    private val viewerEphemeralDir: File = File(appContext.cacheDir, VIEWER_EPHEMERAL_DIR)
+    private val openPdfSessions = mutableSetOf<EphemeralPdfSession>()
 
     /**
      * Observes all encrypted vault items ordered newest-first.
@@ -172,12 +204,94 @@ class VaultRepository internal constructor(
             if (itemTempDir.exists()) {
                 itemTempDir.deleteRecursively()
             }
+            deleteViewerEphemeralForDocument(entity.id)
             vaultDao.deleteFileById(entity.id)
 
             Result.success(entity)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Result.failure(t)
+        }
+    }
+
+    /**
+     * Decrypts [documentId] directly into memory on [ioDispatcher] without writing plaintext files
+     * to disk, suitable for in-app image, text, and [android.media.MediaDataSource] playback.
+     */
+    suspend fun decryptDocumentBytes(documentId: String): ByteArray = withContext(ioDispatcher) {
+        val entity = vaultDao.getFileById(documentId)
+            ?: throw NoSuchElementException("Vault entry not found for id: $documentId")
+
+        val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+        if (!blobFile.exists()) {
+            throw FileNotFoundException("Encrypted vault blob missing: ${entity.encryptedFileName}")
+        }
+
+        val initialCapacity = entity.fileSizeBytes
+            .coerceIn(0L, MAX_IN_MEMORY_HINT_BYTES.toLong())
+            .toInt()
+        val buffer = ByteArrayOutputStream(initialCapacity)
+        blobFile.inputStream().use { input ->
+            cryptoEngine.decryptStream(input, buffer)
+        }
+        buffer.toByteArray()
+    }
+
+    /**
+     * Decrypts a PDF document into a private ephemeral file inside `cacheDir/viewer_ephemeral`
+     * (never exposed by `FileProvider`) and returns a seekable [EphemeralPdfSession].
+     */
+    suspend fun openEphemeralPdf(documentId: String): EphemeralPdfSession = withContext(ioDispatcher) {
+        var ephemeralFile: File? = null
+        try {
+            val entity = vaultDao.getFileById(documentId)
+                ?: throw NoSuchElementException("Vault entry not found for id: $documentId")
+
+            val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+            if (!blobFile.exists()) {
+                throw FileNotFoundException("Encrypted vault blob missing: ${entity.encryptedFileName}")
+            }
+
+            if (!viewerEphemeralDir.exists() && !viewerEphemeralDir.mkdirs()) {
+                throw IllegalStateException("Failed to create ephemeral PDF viewer directory.")
+            }
+
+            val safePrefix = sanitizeFileName(entity.id)
+            val nonce = UUID.randomUUID().toString().take(8)
+            val targetFile = File(viewerEphemeralDir, "${safePrefix}_$nonce.pdf")
+            val canonicalParent = viewerEphemeralDir.canonicalPath + File.separator
+            if (!targetFile.canonicalPath.startsWith(canonicalParent)) {
+                throw SecurityException("Resolved ephemeral path escaped viewer_ephemeral directory.")
+            }
+            ephemeralFile = targetFile
+
+            blobFile.inputStream().use { input ->
+                targetFile.outputStream().use { output ->
+                    cryptoEngine.decryptStream(input, output)
+                }
+            }
+
+            val descriptor = ParcelFileDescriptor.open(targetFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            val session = EphemeralPdfSession(
+                file = targetFile,
+                descriptor = descriptor,
+                onClose = { closed ->
+                    synchronized(openPdfSessions) {
+                        openPdfSessions.remove(closed)
+                    }
+                }
+            )
+            synchronized(openPdfSessions) {
+                openPdfSessions.add(session)
+            }
+            session
+        } catch (t: Throwable) {
+            ephemeralFile?.let { file ->
+                runCatching {
+                    if (file.exists()) file.delete()
+                }
+            }
+            throw t
         }
     }
 
@@ -255,6 +369,7 @@ class VaultRepository internal constructor(
                 if (itemTempDir.exists()) {
                     itemTempDir.deleteRecursively()
                 }
+                deleteViewerEphemeralForDocument(entity.id)
             } else {
                 val fallbackBlob = File(vaultBlobsDir, "$fileId.dat")
                 if (fallbackBlob.exists()) {
@@ -264,6 +379,7 @@ class VaultRepository internal constructor(
                 if (fallbackTempDir.exists()) {
                     fallbackTempDir.deleteRecursively()
                 }
+                deleteViewerEphemeralForDocument(fileId)
             }
 
             vaultDao.deleteFileById(fileId)
@@ -275,8 +391,8 @@ class VaultRepository internal constructor(
     }
 
     /**
-     * Securely removes all ephemeral decrypted files inside `cacheDir/decrypted_temp` without
-     * affecting encrypted blobs in `filesDir/vault_blobs`.
+     * Securely removes all ephemeral decrypted files inside `cacheDir/decrypted_temp` and
+     * `cacheDir/viewer_ephemeral` without affecting encrypted blobs in `filesDir/vault_blobs`.
      */
     suspend fun clearTempDecryptedFiles(): Result<Unit> = withContext(ioDispatcher) {
         try {
@@ -285,10 +401,56 @@ class VaultRepository internal constructor(
                     child.deleteRecursively()
                 }
             }
+            clearViewerEphemeralInternal()
             Result.success(Unit)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Result.failure(t)
+        }
+    }
+
+    /**
+     * Removes any ephemeral PDF files in `cacheDir/viewer_ephemeral`.
+     */
+    suspend fun clearViewerEphemeralFiles(): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            clearViewerEphemeralInternal()
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    private fun clearViewerEphemeralInternal() {
+        val activeSessions = synchronized(openPdfSessions) {
+            openPdfSessions.toList().also { openPdfSessions.clear() }
+        }
+        activeSessions.forEach { session ->
+            runCatching { session.close() }
+        }
+        if (viewerEphemeralDir.exists()) {
+            viewerEphemeralDir.listFiles()?.forEach { child ->
+                child.deleteRecursively()
+            }
+        }
+    }
+
+    private fun deleteViewerEphemeralForDocument(documentId: String) {
+        val prefix = sanitizeFileName(documentId) + "_"
+        val matchingSessions = synchronized(openPdfSessions) {
+            openPdfSessions.filter { it.file.name.startsWith(prefix) }.also {
+                openPdfSessions.removeAll(it.toSet())
+            }
+        }
+        matchingSessions.forEach { session ->
+            runCatching { session.close() }
+        }
+        if (!viewerEphemeralDir.exists()) return
+        viewerEphemeralDir.listFiles()?.forEach { child ->
+            if (child.name.startsWith(prefix)) {
+                child.deleteRecursively()
+            }
         }
     }
 
@@ -414,6 +576,8 @@ class VaultRepository internal constructor(
     companion object {
         const val VAULT_BLOBS_DIR = "vault_blobs"
         const val DECRYPTED_TEMP_DIR = "decrypted_temp"
+        const val VIEWER_EPHEMERAL_DIR = "viewer_ephemeral"
+        private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
         private const val GCM_TAG_LENGTH_BYTES = 16
         private const val MEDIA_DOCUMENTS_AUTHORITY = "com.android.providers.media.documents"
