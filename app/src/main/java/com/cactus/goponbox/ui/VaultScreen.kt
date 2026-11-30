@@ -25,7 +25,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -36,6 +35,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -168,6 +168,8 @@ fun VaultRootScreen(
     onSearchQueryChange: (String) -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
+    onCloseViewer: () -> Unit = {},
+    onOpenDocumentExternally: (String) -> Unit = {},
     onRestoreDocument: (String) -> Unit = {},
     onDeleteDocument: (String) -> Unit,
     onClearMessages: () -> Unit
@@ -188,19 +190,29 @@ fun VaultRootScreen(
                 onPinSubmit = onPinSubmit
             )
         } else {
-            UnlockedVaultScreen(
-                uiState = uiState,
-                onLockClick = onLockClick,
-                onSearchQueryChange = onSearchQueryChange,
-                onImportClick = onImportClick,
-                onOpenDocument = onOpenDocument,
-                onRestoreDocument = onRestoreDocument,
-                onDeleteDocument = onDeleteDocument,
-                onSetVaultPin = onSetVaultPin,
-                onRemoveVaultPin = onRemoveVaultPin,
-                onConsumePinSettingsRequest = onConsumePinSettingsRequest,
-                onClearMessages = onClearMessages
-            )
+            val viewerContent = uiState.activeViewerContent
+            if (viewerContent != null) {
+                InAppDocumentViewer(
+                    content = viewerContent,
+                    onClose = onCloseViewer,
+                    onLockVault = onLockClick,
+                    onOpenExternally = onOpenDocumentExternally
+                )
+            } else {
+                UnlockedVaultScreen(
+                    uiState = uiState,
+                    onLockClick = onLockClick,
+                    onSearchQueryChange = onSearchQueryChange,
+                    onImportClick = onImportClick,
+                    onOpenDocument = onOpenDocument,
+                    onRestoreDocument = onRestoreDocument,
+                    onDeleteDocument = onDeleteDocument,
+                    onSetVaultPin = onSetVaultPin,
+                    onRemoveVaultPin = onRemoveVaultPin,
+                    onConsumePinSettingsRequest = onConsumePinSettingsRequest,
+                    onClearMessages = onClearMessages
+                )
+            }
         }
     }
 }
@@ -1055,6 +1067,7 @@ private fun VaultDocumentCard(
     onDeleteClick: () -> Unit
 ) {
     Card(
+        onClick = onOpenClick,
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
@@ -1125,8 +1138,8 @@ private fun VaultDocumentCard(
             } else {
                 IconButton(onClick = onOpenClick) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = "Decrypt and open ${file.originalName}",
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = "View ${file.originalName} in-app",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
@@ -1155,7 +1168,7 @@ private fun shortMimeLabel(mimeType: String): String {
     return if (subtype.length > 10) subtype.take(10) else subtype
 }
 
-private fun formatReadableSize(bytes: Long): String {
+internal fun formatReadableSize(bytes: Long): String {
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
     if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)

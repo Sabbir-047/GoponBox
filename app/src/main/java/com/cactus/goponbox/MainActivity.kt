@@ -163,6 +163,8 @@ class MainActivity : FragmentActivity() {
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onImportClick = { launchOpenDocumentPicker() },
                     onOpenDocument = viewModel::requestOpenDocument,
+                    onCloseViewer = viewModel::closeDocumentViewer,
+                    onOpenDocumentExternally = viewModel::openDocumentExternally,
                     onRestoreDocument = viewModel::requestRestoreDocument,
                     onDeleteDocument = viewModel::deleteDocument,
                     onClearMessages = viewModel::clearMessages

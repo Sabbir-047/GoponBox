@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -32,6 +33,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -52,6 +54,7 @@ class VaultRepositoryTest {
     private lateinit var repository: VaultRepository
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
+    private lateinit var viewerEphemeralDir: File
     private lateinit var sourceStagingDir: File
 
     private fun generateTestKey(): SecretKey {
@@ -65,10 +68,12 @@ class VaultRepositoryTest {
         context = ApplicationProvider.getApplicationContext()
         vaultBlobsDir = File(context.filesDir, VaultRepository.VAULT_BLOBS_DIR)
         tempDecryptedDir = File(context.cacheDir, VaultRepository.DECRYPTED_TEMP_DIR)
+        viewerEphemeralDir = File(context.cacheDir, VaultRepository.VIEWER_EPHEMERAL_DIR)
         sourceStagingDir = File(context.cacheDir, "test_sources")
 
         vaultBlobsDir.deleteRecursively()
         tempDecryptedDir.deleteRecursively()
+        viewerEphemeralDir.deleteRecursively()
         sourceStagingDir.deleteRecursively()
         sourceStagingDir.mkdirs()
 
@@ -96,6 +101,7 @@ class VaultRepositoryTest {
         database.close()
         vaultBlobsDir.deleteRecursively()
         tempDecryptedDir.deleteRecursively()
+        viewerEphemeralDir.deleteRecursively()
         sourceStagingDir.deleteRecursively()
         DeletableTestProvider.clearEntries()
     }
@@ -336,6 +342,65 @@ class VaultRepositoryTest {
 
         val nonMediaUri = Uri.parse("content://com.example.other/file/99")
         assertNull(repository.resolveMediaStoreUri(nonMediaUri))
+    }
+
+    @Test
+    fun decryptDocumentBytesReturnsExactBytesWithoutTouchingTempDirs() = runTest {
+        val imagePayload = ByteArray(1024) { index -> (index * 17 and 0xFF).toByte() }
+        val entity = repository.importFromUri(
+            uri = createSourceUri("in_memory_photo.png", imagePayload),
+            displayNameOverride = "in_memory_photo.png"
+        ).getOrThrow()
+
+        val decrypted = repository.decryptDocumentBytes(entity.id)
+        assertArrayEquals(imagePayload, decrypted)
+        assertTrue(
+            "In-memory decryption must not write into decrypted_temp",
+            tempDecryptedDir.listFiles()?.isEmpty() ?: true
+        )
+        assertTrue(
+            "In-memory decryption must not write into viewer_ephemeral",
+            viewerEphemeralDir.listFiles()?.isEmpty() ?: true
+        )
+    }
+
+    @Test
+    fun openEphemeralPdfUsesViewerEphemeralDirAndDeletesFileOnCloseAndClear() = runTest {
+        val pdfBytes = "%PDF-1.4\n%Sample PDF stream\n".toByteArray(Charsets.UTF_8)
+        val entity = repository.importFromUri(
+            uri = createSourceUri("deed_scan.pdf", pdfBytes),
+            displayNameOverride = "deed_scan.pdf"
+        ).getOrThrow()
+
+        val session = repository.openEphemeralPdf(entity.id)
+        assertTrue(session.file.exists())
+        assertTrue(
+            "Ephemeral PDF must live inside cacheDir/viewer_ephemeral",
+            session.file.canonicalPath.startsWith(viewerEphemeralDir.canonicalPath + File.separator)
+        )
+        assertTrue(
+            "Ephemeral PDF must not live inside FileProvider's decrypted_temp",
+            tempDecryptedDir.listFiles()?.isEmpty() ?: true
+        )
+
+        // FileProvider must refuse to share files outside decrypted_temp.
+        assertThrows(IllegalArgumentException::class.java) {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", session.file)
+        }
+
+        val descriptorBytes = ParcelFileDescriptor.AutoCloseInputStream(session.descriptor).use { it.readBytes() }
+        assertArrayEquals(pdfBytes, descriptorBytes)
+
+        session.close()
+        assertFalse("Closing EphemeralPdfSession must immediately delete ephemeral PDF", session.file.exists())
+
+        // Opening another ephemeral PDF and clearing viewer_ephemeral also cleans it while keeping .dat intact.
+        val secondSession = repository.openEphemeralPdf(entity.id)
+        assertTrue(secondSession.file.exists())
+        assertTrue(repository.clearViewerEphemeralFiles().isSuccess)
+        assertFalse(secondSession.file.exists())
+        secondSession.close()
+        assertTrue(File(vaultBlobsDir, entity.encryptedFileName).exists())
     }
 
     class DeletableTestProvider : ContentProvider() {

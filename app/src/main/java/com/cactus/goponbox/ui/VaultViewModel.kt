@@ -364,10 +364,11 @@ class VaultViewModel(
     }
 
     /**
-     * Locks the vault immediately, resets transient PIN buffers/errors, clears pending viewer
-     * and picker intents, and wipes `decrypted_temp`.
+     * Locks the vault immediately, closes any active in-app viewer, clears transient PIN
+     * buffers/errors, clears pending viewer/picker intents, and wipes temporary/ephemeral caches.
      */
     fun lockVault() {
+        val previousViewer = _uiState.value.activeViewerContent
         cooldownTickerJob?.cancel()
         cooldownTickerJob = null
         _uiState.update {
@@ -380,6 +381,7 @@ class VaultViewModel(
                 isImporting = false,
                 isRestoring = false,
                 activeFileId = null,
+                activeViewerContent = null,
                 errorMessage = null,
                 statusMessage = null,
                 pendingViewUri = null,
@@ -389,8 +391,10 @@ class VaultViewModel(
                 pendingRestoreDocument = null
             )
         }
+        previousViewer?.dispose()
         viewModelScope.launch {
             repository.clearTempDecryptedFiles()
+            repository.clearViewerEphemeralFiles()
         }
         refreshPinState()
     }
@@ -653,10 +657,116 @@ class VaultViewModel(
     }
 
     /**
-     * Decrypts the vault item matching [fileId] into `decrypted_temp` and exposes a pending
-     * `FileProvider` URI for the Activity to launch `Intent.ACTION_VIEW`.
+     * Decrypts and opens [fileId] inside the zero-leak in-app viewer (`InAppDocumentViewer`),
+     * routing images, text, and media via memory and PDFs via `viewer_ephemeral`, while routing
+     * unsupported file formats to a metadata preview with explicit external-app fallback.
      */
     fun requestOpenDocument(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before opening documents.")
+            }
+            return
+        }
+
+        val targetEntity = _uiState.value.files.firstOrNull { it.id == fileId }
+        if (targetEntity == null) {
+            _uiState.update {
+                it.copy(errorMessage = "Document no longer exists in vault.")
+            }
+            return
+        }
+
+        val previousViewer = _uiState.value.activeViewerContent
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    activeFileId = fileId,
+                    activeViewerContent = null,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            previousViewer?.dispose()
+
+            try {
+                val viewerContent: VaultViewerContent = when (
+                    val format = classifyViewerFormat(targetEntity.mimeType, targetEntity.originalName)
+                ) {
+                    VaultViewerFormat.IMAGE -> {
+                        val bytes = repository.decryptDocumentBytes(fileId)
+                        VaultViewerContent.ImageContent(targetEntity, bytes)
+                    }
+                    VaultViewerFormat.PDF -> {
+                        val session = repository.openEphemeralPdf(fileId)
+                        VaultViewerContent.PdfContent(targetEntity, session)
+                    }
+                    VaultViewerFormat.TEXT -> {
+                        val bytes = repository.decryptDocumentBytes(fileId)
+                        val preview = try {
+                            decodeTextPreview(bytes)
+                        } finally {
+                            bytes.fill(0)
+                        }
+                        VaultViewerContent.TextContent(
+                            document = targetEntity,
+                            text = preview.text,
+                            lineCount = preview.lineCount,
+                            isTruncated = preview.isTruncated
+                        )
+                    }
+                    VaultViewerFormat.AUDIO, VaultViewerFormat.VIDEO -> {
+                        val bytes = repository.decryptDocumentBytes(fileId)
+                        VaultViewerContent.MediaContent(
+                            document = targetEntity,
+                            bytes = bytes,
+                            isVideo = format == VaultViewerFormat.VIDEO
+                        )
+                    }
+                    VaultViewerFormat.UNSUPPORTED -> {
+                        VaultViewerContent.UnsupportedContent(targetEntity)
+                    }
+                }
+
+                _uiState.update {
+                    it.copy(
+                        activeFileId = null,
+                        activeViewerContent = viewerContent
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(activeFileId = null) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activeFileId = null,
+                        activeViewerContent = null,
+                        errorMessage = t.message ?: "Failed to decrypt document."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Closes the active in-app document viewer, zeroes decrypted byte buffers, and wipes any
+     * ephemeral PDF file immediately.
+     */
+    fun closeDocumentViewer() {
+        val currentViewer = _uiState.value.activeViewerContent ?: return
+        _uiState.update { it.copy(activeViewerContent = null) }
+        currentViewer.dispose()
+        viewModelScope.launch {
+            repository.clearViewerEphemeralFiles()
+        }
+    }
+
+    /**
+     * Explicit fallback handoff for unsupported formats: decrypts [fileId] into scoped
+     * `decrypted_temp` storage and exposes a `FileProvider` URI for external `Intent.ACTION_VIEW`.
+     */
+    fun openDocumentExternally(fileId: String) {
         if (!_uiState.value.isUnlocked) {
             _uiState.update {
                 it.copy(errorMessage = "Vault is locked. Authenticate before opening documents.")

@@ -29,6 +29,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,6 +59,7 @@ class VaultViewModelTest {
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
+    private lateinit var viewerEphemeralDir: File
     private var fakeNowMs: Long = 2_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -72,9 +74,11 @@ class VaultViewModelTest {
         context = ApplicationProvider.getApplicationContext()
         vaultBlobsDir = File(context.filesDir, VaultRepository.VAULT_BLOBS_DIR)
         tempDecryptedDir = File(context.cacheDir, VaultRepository.DECRYPTED_TEMP_DIR)
+        viewerEphemeralDir = File(context.cacheDir, VaultRepository.VIEWER_EPHEMERAL_DIR)
 
         vaultBlobsDir.deleteRecursively()
         tempDecryptedDir.deleteRecursively()
+        viewerEphemeralDir.deleteRecursively()
 
         Robolectric.setupContentProvider(TestDocumentProvider::class.java, TestDocumentProvider.AUTHORITY)
 
@@ -128,6 +132,9 @@ class VaultViewModelTest {
         }
         if (::tempDecryptedDir.isInitialized) {
             tempDecryptedDir.deleteRecursively()
+        }
+        if (::viewerEphemeralDir.isInitialized) {
+            viewerEphemeralDir.deleteRecursively()
         }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
         TestDocumentProvider.clearEntries()
@@ -193,19 +200,45 @@ class VaultViewModelTest {
     @Test
     fun requestOpenDocumentSetsPendingUriAndConsumeClearsIt() = runTest(testDispatcher) {
         viewModel.onAuthenticationSucceeded()
-        val uri = registerSafDocument(
+        val pdfUri = registerSafDocument(
             fileName = "Contract.pdf",
             mimeType = "application/pdf",
             content = "Signed contract bytes".toByteArray()
         )
-        viewModel.importDocument(uri)
+        viewModel.importDocument(pdfUri)
         assertNull(viewModel.uiState.value.errorMessage)
 
-        val storedFile = viewModel.uiState.value.files.single()
-        viewModel.requestOpenDocument(storedFile.id)
+        val storedPdf = viewModel.uiState.value.files.single()
+        viewModel.requestOpenDocument(storedPdf.id)
 
+        val pdfViewer = viewModel.uiState.value.activeViewerContent as? VaultViewerContent.PdfContent
+        assertNotNull("Primary Open must open in-app PDF viewer", pdfViewer)
+        assertNull("In-app open must not immediately fire external intent", viewModel.uiState.value.pendingViewUri)
+        assertTrue("In-app PDF must not leak into decrypted_temp", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(pdfViewer!!.ephemeralSession.file.exists())
+
+        viewModel.closeDocumentViewer()
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertFalse("Closing PDF viewer must delete ephemeral file", pdfViewer.ephemeralSession.file.exists())
+
+        // Unsupported formats expose explicit external-app FileProvider fallback.
+        val docxUri = registerSafDocument(
+            fileName = "Agreement.docx",
+            mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            content = "DOCX-binary".toByteArray()
+        )
+        viewModel.importDocument(docxUri)
+        val storedDocx = viewModel.uiState.value.files.first { it.originalName == "Agreement.docx" }
+        viewModel.requestOpenDocument(storedDocx.id)
+        assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.UnsupportedContent)
+        assertNull(viewModel.uiState.value.pendingViewUri)
+
+        viewModel.openDocumentExternally(storedDocx.id)
         assertNotNull(viewModel.uiState.value.pendingViewUri)
-        assertEquals("application/pdf", viewModel.uiState.value.pendingViewMimeType)
+        assertEquals(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            viewModel.uiState.value.pendingViewMimeType
+        )
 
         viewModel.consumePendingViewIntent()
         assertNull(viewModel.uiState.value.pendingViewUri)
@@ -223,6 +256,7 @@ class VaultViewModelTest {
 
         viewModel.clearMessages()
         viewModel.requestOpenDocument("any-file-id")
+        assertNull(viewModel.uiState.value.activeViewerContent)
         assertNull(viewModel.uiState.value.pendingViewUri)
         assertNotNull(viewModel.uiState.value.errorMessage)
         assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
@@ -231,24 +265,36 @@ class VaultViewModelTest {
     @Test
     fun lockVaultWipesDecryptedTempFilesAndResetsLockState() = runTest(testDispatcher) {
         viewModel.onAuthenticationSucceeded()
-        val uri = registerSafDocument("Medical_Report.pdf", "application/pdf", "Confidential".toByteArray())
-        viewModel.importDocument(uri)
+        val pdfUri = registerSafDocument("Medical_Report.pdf", "application/pdf", "Confidential".toByteArray())
+        val zipUri = registerSafDocument("Bundle.zip", "application/zip", "PK-archive".toByteArray())
+        viewModel.importDocument(pdfUri)
+        viewModel.importDocument(zipUri)
         assertNull(viewModel.uiState.value.errorMessage)
 
-        val stored = viewModel.uiState.value.files.single()
-        viewModel.requestOpenDocument(stored.id)
+        val storedPdf = viewModel.uiState.value.files.first { it.originalName == "Medical_Report.pdf" }
+        val storedZip = viewModel.uiState.value.files.first { it.originalName == "Bundle.zip" }
 
+        // Open external fallback for zip (creates decrypted_temp) then open in-app PDF (creates viewer_ephemeral).
+        viewModel.openDocumentExternally(storedZip.id)
         assertNotNull(viewModel.uiState.value.pendingViewUri)
-        assertTrue(File(File(tempDecryptedDir, stored.id), "Medical_Report.pdf").exists())
-        assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
+        assertTrue(File(File(tempDecryptedDir, storedZip.id), "Bundle.zip").exists())
+
+        viewModel.requestOpenDocument(storedPdf.id)
+        val pdfContent = viewModel.uiState.value.activeViewerContent as VaultViewerContent.PdfContent
+        assertTrue(pdfContent.ephemeralSession.file.exists())
+        assertTrue(File(vaultBlobsDir, storedPdf.encryptedFileName).exists())
 
         viewModel.lockVault()
 
         assertFalse(viewModel.uiState.value.isUnlocked)
+        assertNull(viewModel.uiState.value.activeViewerContent)
         assertNull(viewModel.uiState.value.pendingViewUri)
         assertNull(viewModel.uiState.value.pendingViewMimeType)
+        assertFalse("Ephemeral PDF must be deleted on lock", pdfContent.ephemeralSession.file.exists())
+        assertTrue("viewer_ephemeral must be wiped on lock", viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
         assertTrue("decrypted_temp must be wiped on lock", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
-        assertTrue("Encrypted .dat blob must stay intact", File(vaultBlobsDir, stored.encryptedFileName).exists())
+        assertTrue("Encrypted .dat blob must stay intact", File(vaultBlobsDir, storedPdf.encryptedFileName).exists())
+        assertTrue("Encrypted .dat blob must stay intact", File(vaultBlobsDir, storedZip.encryptedFileName).exists())
     }
 
     @Test
@@ -351,6 +397,74 @@ class VaultViewModelTest {
         assertEquals("", viewModel.uiState.value.enteredPin)
         assertNull(viewModel.uiState.value.errorMessage)
         assertFalse(viewModel.uiState.value.openPinSettingsRequested)
+    }
+
+    @Test
+    fun requestOpenDocumentRoutesFormatsToZeroLeakInAppViewersAndClearsOnClose() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        val imageBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val textBytes = "line1\nline2\nগোপনবক্স".toByteArray(Charsets.UTF_8)
+        val audioBytes = "AUDIO-STREAM-BYTES".toByteArray(Charsets.UTF_8)
+        val videoBytes = "VIDEO-STREAM-BYTES".toByteArray(Charsets.UTF_8)
+        val apkBytes = "APK-ARCHIVE-BYTES".toByteArray(Charsets.UTF_8)
+
+        viewModel.importDocument(registerSafDocument("Photo.png", "image/png", imageBytes))
+        viewModel.importDocument(registerSafDocument("Notes.md", "application/octet-stream", textBytes))
+        viewModel.importDocument(registerSafDocument("Voice.m4a", "audio/mp4", audioBytes))
+        viewModel.importDocument(registerSafDocument("Clip.mp4", "video/mp4", videoBytes))
+        viewModel.importDocument(registerSafDocument("Installer.apk", "application/vnd.android.package-archive", apkBytes))
+
+        val byName = viewModel.uiState.value.files.associateBy { it.originalName }
+
+        // 1. Image -> ImageContent, zero disk temp, zeroes bytes on closeDocumentViewer().
+        viewModel.requestOpenDocument(byName.getValue("Photo.png").id)
+        val imageContent = viewModel.uiState.value.activeViewerContent as VaultViewerContent.ImageContent
+        assertArrayEquals(imageBytes, imageContent.bytes)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+        viewModel.closeDocumentViewer()
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertTrue(imageContent.bytes.all { it == 0.toByte() })
+
+        // 2. Markdown (.md with octet-stream MIME) -> TextContent, zero disk temp.
+        viewModel.requestOpenDocument(byName.getValue("Notes.md").id)
+        val textContent = viewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+        assertEquals("line1\nline2\nগোপনবক্স", textContent.text)
+        assertEquals(3, textContent.lineCount)
+        assertFalse(textContent.isTruncated)
+        viewModel.closeDocumentViewer()
+
+        // 3. Audio -> MediaContent(isVideo = false) & ByteArrayMediaDataSource read + zero on close.
+        viewModel.requestOpenDocument(byName.getValue("Voice.m4a").id)
+        val audioContent = viewModel.uiState.value.activeViewerContent as VaultViewerContent.MediaContent
+        assertFalse(audioContent.isVideo)
+        val mediaSource = ByteArrayMediaDataSource(audioContent.bytes)
+        assertEquals(audioBytes.size.toLong(), mediaSource.size)
+        val readBuf = ByteArray(audioBytes.size)
+        assertEquals(audioBytes.size, mediaSource.readAt(0L, readBuf, 0, readBuf.size))
+        assertArrayEquals(audioBytes, readBuf)
+        assertEquals(-1, mediaSource.readAt(audioBytes.size.toLong(), readBuf, 0, 4))
+        mediaSource.close()
+        assertEquals(-1, mediaSource.readAt(0L, readBuf, 0, 4))
+        assertTrue(audioContent.bytes.all { it == 0.toByte() })
+        viewModel.closeDocumentViewer()
+
+        // 4. Video -> MediaContent(isVideo = true), zero temp files; lockVault clears buffer.
+        viewModel.requestOpenDocument(byName.getValue("Clip.mp4").id)
+        val videoContent = viewModel.uiState.value.activeViewerContent as VaultViewerContent.MediaContent
+        assertTrue(videoContent.isVideo)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        viewModel.lockVault()
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertTrue(videoContent.bytes.all { it == 0.toByte() })
+
+        // 5. Unsupported (.apk) -> UnsupportedContent without writing decrypted_temp until external request.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.requestOpenDocument(byName.getValue("Installer.apk").id)
+        assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.UnsupportedContent)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertNull(viewModel.uiState.value.pendingViewUri)
     }
 
     class TestDocumentProvider : ContentProvider() {

@@ -26,7 +26,8 @@ data class VaultUiState(
     val pendingViewMimeType: String? = null,
     val pendingMediaDeleteUri: Uri? = null,
     val pendingMediaDeleteName: String? = null,
-    val pendingRestoreDocument: VaultFileEntity? = null
+    val pendingRestoreDocument: VaultFileEntity? = null,
+    val activeViewerContent: VaultViewerContent? = null
 ) {
     /**
      * Returns [files] filtered case-insensitively by [searchQuery] across name and MIME type.

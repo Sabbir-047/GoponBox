@@ -31,6 +31,9 @@ import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.VaultViewModel
+import com.cactus.goponbox.ui.VaultViewerContent
+import com.cactus.goponbox.ui.VaultViewerFormat
+import com.cactus.goponbox.ui.classifyViewerFormat
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.Executor
@@ -74,6 +77,7 @@ class VaultEndToEndTest {
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
+    private lateinit var viewerEphemeralDir: File
     private var fakeNowMs: Long = 3_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -88,9 +92,11 @@ class VaultEndToEndTest {
         context = ApplicationProvider.getApplicationContext()
         vaultBlobsDir = File(context.filesDir, VaultRepository.VAULT_BLOBS_DIR)
         tempDecryptedDir = File(context.cacheDir, VaultRepository.DECRYPTED_TEMP_DIR)
+        viewerEphemeralDir = File(context.cacheDir, VaultRepository.VIEWER_EPHEMERAL_DIR)
 
         vaultBlobsDir.deleteRecursively()
         tempDecryptedDir.deleteRecursively()
+        viewerEphemeralDir.deleteRecursively()
 
         Robolectric.setupContentProvider(E2eDocumentProvider::class.java, E2eDocumentProvider.AUTHORITY)
 
@@ -145,6 +151,9 @@ class VaultEndToEndTest {
         if (::tempDecryptedDir.isInitialized) {
             tempDecryptedDir.deleteRecursively()
         }
+        if (::viewerEphemeralDir.isInitialized) {
+            viewerEphemeralDir.deleteRecursively()
+        }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
         E2eDocumentProvider.clearEntries()
         Dispatchers.resetMain()
@@ -189,6 +198,15 @@ class VaultEndToEndTest {
         val taxEntity = filtered.single()
 
         viewModel.requestOpenDocument(taxEntity.id)
+        val textContent = viewModel.uiState.value.activeViewerContent as? VaultViewerContent.TextContent
+        assertNotNull("Text file must open inside in-app viewer", textContent)
+        assertEquals("Annual Tax Summary 2026 — Confidential", textContent?.text)
+        assertNull("Primary Open must not trigger external intent directly", viewModel.uiState.value.pendingViewUri)
+        assertTrue("In-memory text open must not leave files in decrypted_temp", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        viewModel.closeDocumentViewer()
+
+        // Explicit external handoff prepares scoped FileProvider temp preview for fallback viewing.
+        viewModel.openDocumentExternally(taxEntity.id)
         val openUri = viewModel.uiState.value.pendingViewUri
         assertNotNull(openUri)
         assertEquals("text/plain", viewModel.uiState.value.pendingViewMimeType)
@@ -198,15 +216,19 @@ class VaultEndToEndTest {
         assertArrayEquals(taxBytes, tempFile.readBytes())
         viewModel.consumePendingViewIntent()
 
-        // Lock wipes decrypted_temp while keeping encrypted .dat blobs intact
+        // Lock wipes decrypted_temp & viewer_ephemeral while keeping encrypted .dat blobs intact
         viewModel.lockVault()
         assertFalse(viewModel.uiState.value.isUnlocked)
+        assertNull(viewModel.uiState.value.activeViewerContent)
         assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
         assertTrue(File(vaultBlobsDir, taxEntity.encryptedFileName).exists())
 
-        // Re-unlock and reopen cleanly
+        // Re-unlock and reopen cleanly in-app and via external fallback
         viewModel.onAuthenticationSucceeded()
         viewModel.requestOpenDocument(taxEntity.id)
+        assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.TextContent)
+        viewModel.openDocumentExternally(taxEntity.id)
         assertNotNull(viewModel.uiState.value.pendingViewUri)
         assertArrayEquals(taxBytes, File(File(tempDecryptedDir, taxEntity.id), "Tax_2026.txt").readBytes())
     }
@@ -231,10 +253,10 @@ class VaultEndToEndTest {
         assertTrue(File(vaultBlobsDir, first.encryptedFileName).exists())
         assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
 
-        // Open both duplicate-named files simultaneously without collision
-        viewModel.requestOpenDocument(first.id)
+        // Open both duplicate-named files simultaneously via external fallback without collision
+        viewModel.openDocumentExternally(first.id)
         viewModel.consumePendingViewIntent()
-        viewModel.requestOpenDocument(second.id)
+        viewModel.openDocumentExternally(second.id)
         viewModel.consumePendingViewIntent()
 
         val firstTemp = File(File(tempDecryptedDir, first.id), "Statement.pdf")
@@ -268,6 +290,12 @@ class VaultEndToEndTest {
 
         viewModel.requestOpenDocument(stored.id)
         assertNull(viewModel.uiState.value.errorMessage)
+        val emptyTextViewer = viewModel.uiState.value.activeViewerContent as? VaultViewerContent.TextContent
+        assertNotNull(emptyTextViewer)
+        assertEquals("", emptyTextViewer?.text)
+        assertEquals(0, emptyTextViewer?.lineCount)
+
+        viewModel.openDocumentExternally(stored.id)
         assertNotNull(viewModel.uiState.value.pendingViewUri)
 
         val decryptedFile = File(File(tempDecryptedDir, stored.id), "Empty_Marker.txt")
@@ -289,7 +317,12 @@ class VaultEndToEndTest {
         blobFile.writeBytes(corrupted)
 
         viewModel.requestOpenDocument(stored.id)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertNotNull("Corrupted blob must surface an error message", viewModel.uiState.value.errorMessage)
+        assertTrue("No partial ephemeral PDF may remain", viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
 
+        viewModel.clearMessages()
+        viewModel.openDocumentExternally(stored.id)
         assertNull(viewModel.uiState.value.pendingViewUri)
         assertNotNull("Corrupted blob must surface an error message", viewModel.uiState.value.errorMessage)
         assertTrue("No partial plaintext temp file may remain", tempDecryptedDir.listFiles()?.isEmpty() ?: true)
@@ -307,14 +340,18 @@ class VaultEndToEndTest {
                 viewModel.onAuthenticationSucceeded()
             }
             viewModel.requestOpenDocument(stored.id)
+            assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.TextContent)
+            viewModel.openDocumentExternally(stored.id)
             assertNotNull(viewModel.uiState.value.pendingViewUri)
             viewModel.consumePendingViewIntent()
 
             viewModel.lockVault()
             assertFalse(viewModel.uiState.value.isUnlocked)
             assertFalse(viewModel.uiState.value.isImporting)
+            assertNull(viewModel.uiState.value.activeViewerContent)
             assertNull(viewModel.uiState.value.pendingViewUri)
             assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
             assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
         }
     }
@@ -621,6 +658,79 @@ class VaultEndToEndTest {
             activityViewModel.removeVaultPin()
             assertFalse(activityViewModel.uiState.value.isPinConfigured)
             assertFalse(pinSecurityManager.isPinConfigured())
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun inAppViewerZeroLeakFormatsAndLockCleanupEndToEnd() = runTest(testDispatcher) {
+        assertEquals(VaultViewerFormat.IMAGE, classifyViewerFormat("image/jpeg", "pic.jpg"))
+        assertEquals(VaultViewerFormat.PDF, classifyViewerFormat("application/pdf", "deed.pdf"))
+        assertEquals(VaultViewerFormat.TEXT, classifyViewerFormat("application/json", "cfg.json"))
+        assertEquals(VaultViewerFormat.TEXT, classifyViewerFormat("application/octet-stream", "events.log"))
+        assertEquals(VaultViewerFormat.AUDIO, classifyViewerFormat("audio/mpeg", "voice.mp3"))
+        assertEquals(VaultViewerFormat.VIDEO, classifyViewerFormat("video/mp4", "clip.mp4"))
+        assertEquals(VaultViewerFormat.UNSUPPORTED, classifyViewerFormat("application/zip", "archive.zip"))
+        assertEquals(
+            VaultViewerFormat.UNSUPPORTED,
+            classifyViewerFormat("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "budget.xlsx")
+        )
+
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
+            val activityViewModel = controller.get().viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+
+            val pdfPayload = "%PDF-1.5\nE2E PDF payload\n".toByteArray(Charsets.UTF_8)
+            val sheetPayload = "XLSX-archive-payload".toByteArray(Charsets.UTF_8)
+            activityViewModel.importDocument(registerSafDocument("e2e-pdf", "Deed.pdf", "application/pdf", pdfPayload))
+            activityViewModel.importDocument(
+                registerSafDocument(
+                    "e2e-xlsx",
+                    "Budget.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    sheetPayload
+                )
+            )
+
+            val pdfEntity = activityViewModel.uiState.value.files.first { it.originalName == "Deed.pdf" }
+            val xlsxEntity = activityViewModel.uiState.value.files.first { it.originalName == "Budget.xlsx" }
+
+            // Open PDF -> viewer_ephemeral holds temporary PDF while unlocked, zero leak into decrypted_temp.
+            activityViewModel.requestOpenDocument(pdfEntity.id)
+            val pdfContent = activityViewModel.uiState.value.activeViewerContent as VaultViewerContent.PdfContent
+            assertTrue(pdfContent.ephemeralSession.file.exists())
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            // Normal MainActivity stop locks vault and immediately deletes active ephemeral PDF.
+            controller.pause().stop()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.activeViewerContent)
+            assertFalse("Activity stop lock must wipe ephemeral PDF", pdfContent.ephemeralSession.file.exists())
+            assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+            // Re-unlock, open .xlsx -> UnsupportedContent without temp file until explicit external open.
+            controller.restart().start().resume()
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.requestOpenDocument(xlsxEntity.id)
+            assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.UnsupportedContent)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            assertNull(activityViewModel.uiState.value.pendingViewUri)
+
+            activityViewModel.openDocumentExternally(xlsxEntity.id)
+            assertNotNull(activityViewModel.uiState.value.pendingViewUri)
+            assertTrue(File(File(tempDecryptedDir, xlsxEntity.id), "Budget.xlsx").exists())
+            activityViewModel.consumePendingViewIntent()
 
             controller.pause().stop().destroy()
         } finally {
