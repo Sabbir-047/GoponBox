@@ -83,6 +83,16 @@ class MainActivity : FragmentActivity() {
             onMediaDeleteDialogResult(result.resultCode)
         }
 
+    private val backupExportLauncher: ActivityResultLauncher<Intent> =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            onBackupExportPickerResult(result.resultCode, result.data?.data)
+        }
+
+    private val backupImportLauncher: ActivityResultLauncher<Array<String>> =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { selectedUri ->
+            onBackupImportPickerResult(selectedUri)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
@@ -142,6 +152,18 @@ class MainActivity : FragmentActivity() {
                     launchRestoreDocumentPicker(doc)
                 }
 
+                LaunchedEffect(uiState.pendingBackupExportFileName) {
+                    val fileName = uiState.pendingBackupExportFileName ?: return@LaunchedEffect
+                    viewModel.consumePendingBackupExportRequest()
+                    launchBackupExportPicker(fileName)
+                }
+
+                LaunchedEffect(uiState.pendingBackupImportPicker) {
+                    if (!uiState.pendingBackupImportPicker) return@LaunchedEffect
+                    viewModel.consumePendingBackupImportPicker()
+                    launchBackupImportPicker()
+                }
+
                 VaultRootScreen(
                     uiState = uiState,
                     onUnlockClick = { viewModel.authenticate(this@MainActivity) },
@@ -159,6 +181,10 @@ class MainActivity : FragmentActivity() {
                     onSetVaultPin = viewModel::setVaultPin,
                     onRemoveVaultPin = viewModel::removeVaultPin,
                     onConsumePinSettingsRequest = viewModel::consumeOpenPinSettingsRequest,
+                    onRequestBackupExport = viewModel::requestBackupExport,
+                    onRequestBackupImportPicker = viewModel::requestBackupImportPicker,
+                    onConfirmBackupImport = viewModel::confirmBackupImport,
+                    onCancelBackupImport = viewModel::cancelBackupImport,
                     onLockClick = { viewModel.lockVault() },
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onImportClick = { launchOpenDocumentPicker() },
@@ -224,6 +250,44 @@ class MainActivity : FragmentActivity() {
         if (resultCode == Activity.RESULT_OK && destinationUri != null && documentId != null) {
             viewModel.restoreDocumentToUri(documentId, destinationUri)
         }
+    }
+
+    internal fun launchBackupExportPicker(fileName: String) {
+        val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        try {
+            isLaunchingDocumentPicker = true
+            backupExportLauncher.launch(createIntent)
+        } catch (t: Throwable) {
+            isLaunchingDocumentPicker = false
+            viewModel.cancelBackupExport()
+            viewModel.reportError(
+                t.message ?: "Unable to launch destination picker for encrypted backup."
+            )
+        }
+    }
+
+    internal fun onBackupExportPickerResult(resultCode: Int, destinationUri: Uri?) {
+        isLaunchingDocumentPicker = false
+        if (resultCode == Activity.RESULT_OK && destinationUri != null) {
+            viewModel.completeBackupExport(destinationUri)
+        } else {
+            viewModel.cancelBackupExport()
+        }
+    }
+
+    internal fun launchBackupImportPicker() {
+        launchDocumentPickerSafely {
+            backupImportLauncher.launch(arrayOf("*/*"))
+        }
+    }
+
+    internal fun onBackupImportPickerResult(selectedUri: Uri?) {
+        isLaunchingDocumentPicker = false
+        viewModel.onBackupImportUriSelected(selectedUri)
     }
 
     internal fun launchMediaDeletePrompt(sourceUri: Uri, documentName: String?) {

@@ -8,8 +8,15 @@ import androidx.lifecycle.viewModelScope
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.BiometricAuthResult
+import com.cactus.goponbox.security.CorruptedBackupException
+import com.cactus.goponbox.security.InvalidBackupPassphraseException
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PinVerificationResult
+import com.cactus.goponbox.security.VaultBackupManager
+import java.io.FileNotFoundException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -31,13 +38,15 @@ class VaultViewModel(
     private val repository: VaultRepository,
     private val biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
     private val pinSecurityManager: PinSecurityManager? = null,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(VaultUiState())
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
     private var cooldownTickerJob: Job? = null
+    private var pendingExportPassphrase: CharArray? = null
 
     init {
         viewModelScope.launch {
@@ -369,6 +378,8 @@ class VaultViewModel(
      */
     fun lockVault() {
         val previousViewer = _uiState.value.activeViewerContent
+        pendingExportPassphrase?.fill('\u0000')
+        pendingExportPassphrase = null
         cooldownTickerJob?.cancel()
         cooldownTickerJob = null
         _uiState.update {
@@ -380,6 +391,8 @@ class VaultViewModel(
                 openPinSettingsRequested = false,
                 isImporting = false,
                 isRestoring = false,
+                isBackingUp = false,
+                isRestoringBackup = false,
                 activeFileId = null,
                 activeViewerContent = null,
                 errorMessage = null,
@@ -388,7 +401,10 @@ class VaultViewModel(
                 pendingViewMimeType = null,
                 pendingMediaDeleteUri = null,
                 pendingMediaDeleteName = null,
-                pendingRestoreDocument = null
+                pendingRestoreDocument = null,
+                pendingBackupExportFileName = null,
+                pendingBackupImportPicker = false,
+                pendingBackupImportUri = null
             )
         }
         previousViewer?.dispose()
@@ -859,6 +875,246 @@ class VaultViewModel(
     }
 
     /**
+     * Validates a backup passphrase (min 6 characters) and triggers the SAF save picker for
+     * exporting an encrypted `.gbox` archive.
+     */
+    fun requestBackupExport(passphrase: String, confirmPassphrase: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before creating a backup.")
+            }
+            return
+        }
+        if (passphrase.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+            _uiState.update {
+                it.copy(errorMessage = "Backup passphrase must be at least $MIN_BACKUP_PASSPHRASE_LENGTH characters.")
+            }
+            return
+        }
+        if (passphrase != confirmPassphrase) {
+            _uiState.update {
+                it.copy(errorMessage = "Backup passphrase confirmation does not match.")
+            }
+            return
+        }
+
+        pendingExportPassphrase?.fill('\u0000')
+        pendingExportPassphrase = passphrase.toCharArray()
+
+        val stamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+        val defaultName = "goponbox-backup-$stamp.gbox"
+        _uiState.update {
+            it.copy(
+                pendingBackupExportFileName = defaultName,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Clears [VaultUiState.pendingBackupExportFileName] once the Activity launches the save picker.
+     */
+    fun consumePendingBackupExportRequest() {
+        _uiState.update { it.copy(pendingBackupExportFileName = null) }
+    }
+
+    /**
+     * Cancels a pending backup export and zeroes any cached passphrase buffer immediately.
+     */
+    fun cancelBackupExport() {
+        pendingExportPassphrase?.fill('\u0000')
+        pendingExportPassphrase = null
+        _uiState.update { it.copy(pendingBackupExportFileName = null, isBackingUp = false) }
+    }
+
+    /**
+     * Writes an encrypted `.gbox` backup archive to [destinationUri] and zeroes the passphrase.
+     */
+    fun completeBackupExport(destinationUri: Uri) {
+        val passphrase = pendingExportPassphrase
+        pendingExportPassphrase = null
+        if (!_uiState.value.isUnlocked || passphrase == null) {
+            passphrase?.fill('\u0000')
+            _uiState.update {
+                it.copy(errorMessage = "Backup export cancelled or vault locked.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isBackingUp = true, errorMessage = null, statusMessage = null)
+            }
+            try {
+                val result = withContext(ioDispatcher) {
+                    val out = repository.openOutputStream(destinationUri)
+                        ?: throw FileNotFoundException("Unable to open backup destination URI: $destinationUri")
+                    out.use { stream ->
+                        backupManager.exportBackup(passphrase, stream)
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isBackingUp = false,
+                        statusMessage = "Exported ${result.exportedCount} file${if (result.exportedCount == 1) "" else "s"} to encrypted .gbox backup."
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isBackingUp = false) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isBackingUp = false,
+                        errorMessage = t.message ?: "Failed to export .gbox backup."
+                    )
+                }
+            } finally {
+                passphrase.fill('\u0000')
+            }
+        }
+    }
+
+    /**
+     * Triggers the SAF document picker to choose an existing `.gbox` backup file for import.
+     */
+    fun requestBackupImportPicker() {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before importing a backup.")
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                pendingBackupImportPicker = true,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Clears [VaultUiState.pendingBackupImportPicker] once the Activity opens the file picker.
+     */
+    fun consumePendingBackupImportPicker() {
+        _uiState.update { it.copy(pendingBackupImportPicker = false) }
+    }
+
+    /**
+     * Records a user-selected `.gbox` URI so the UI prompts for its backup passphrase.
+     */
+    fun onBackupImportUriSelected(selectedUri: Uri?) {
+        if (selectedUri == null || !_uiState.value.isUnlocked) return
+        _uiState.update {
+            it.copy(
+                pendingBackupImportUri = selectedUri,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Dismisses the backup passphrase prompt and clears the pending import URI.
+     */
+    fun cancelBackupImport() {
+        _uiState.update {
+            it.copy(
+                pendingBackupImportUri = null,
+                pendingBackupImportPicker = false,
+                isRestoringBackup = false,
+                errorMessage = null
+            )
+        }
+    }
+
+    /**
+     * Decrypts the selected `.gbox` backup using [passphrase] and restores its files into the vault.
+     */
+    fun confirmBackupImport(passphrase: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(
+                    pendingBackupImportUri = null,
+                    errorMessage = "Vault is locked. Authenticate before importing a backup."
+                )
+            }
+            return
+        }
+        val sourceUri = _uiState.value.pendingBackupImportUri ?: run {
+            _uiState.update { it.copy(errorMessage = "No .gbox backup file selected.") }
+            return
+        }
+        if (passphrase.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Enter the backup passphrase.") }
+            return
+        }
+
+        val passChars = passphrase.toCharArray()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isRestoringBackup = true, errorMessage = null, statusMessage = null)
+            }
+            try {
+                val result = withContext(ioDispatcher) {
+                    val input = repository.openInputStream(sourceUri)
+                        ?: throw FileNotFoundException("Unable to read backup file URI: $sourceUri")
+                    input.use { stream ->
+                        backupManager.importBackup(passChars, stream)
+                    }
+                }
+                val summary = when {
+                    result.importedCount == 0 && result.skippedCount == 0 ->
+                        "Backup archive was empty (0 files)."
+                    result.importedCount == 0 ->
+                        "All ${result.skippedCount} file${if (result.skippedCount == 1) "" else "s"} from backup already exist in vault."
+                    result.skippedCount > 0 ->
+                        "Restored ${result.importedCount} file${if (result.importedCount == 1) "" else "s"} from encrypted backup (${result.skippedCount} duplicate${if (result.skippedCount == 1) "" else "s"} skipped)."
+                    else ->
+                        "Restored ${result.importedCount} file${if (result.importedCount == 1) "" else "s"} from encrypted backup"
+                }
+                _uiState.update {
+                    it.copy(
+                        isRestoringBackup = false,
+                        pendingBackupImportUri = null,
+                        statusMessage = summary
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isRestoringBackup = false) }
+                throw e
+            } catch (e: InvalidBackupPassphraseException) {
+                _uiState.update {
+                    it.copy(
+                        isRestoringBackup = false,
+                        errorMessage = e.message ?: "Incorrect backup passphrase."
+                    )
+                }
+            } catch (e: CorruptedBackupException) {
+                _uiState.update {
+                    it.copy(
+                        isRestoringBackup = false,
+                        pendingBackupImportUri = null,
+                        errorMessage = e.message ?: "Backup file is corrupted or invalid."
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isRestoringBackup = false,
+                        pendingBackupImportUri = null,
+                        errorMessage = t.message ?: "Failed to import .gbox backup."
+                    )
+                }
+            } finally {
+                passChars.fill('\u0000')
+            }
+        }
+    }
+
+    /**
      * Surfaces an operational or viewer dispatch error cleanly in UI state.
      */
     fun reportError(message: String) {
@@ -881,6 +1137,7 @@ class VaultViewModel(
     }
 
     companion object {
+        const val MIN_BACKUP_PASSPHRASE_LENGTH = 6
         const val MANUAL_DELETE_STATUS =
             "Encrypted in vault. Original file could not be removed automatically — delete it manually if desired."
 
@@ -888,7 +1145,8 @@ class VaultViewModel(
             repository: VaultRepository,
             biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
             pinSecurityManager: PinSecurityManager? = null,
-            ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+            backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
         ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -900,7 +1158,8 @@ class VaultViewModel(
                         repository = repository,
                         biometricAuthManager = biometricAuthManager,
                         pinSecurityManager = pinSecurityManager,
-                        ioDispatcher = ioDispatcher
+                        ioDispatcher = ioDispatcher,
+                        backupManager = backupManager
                     ) as T
                 }
             }

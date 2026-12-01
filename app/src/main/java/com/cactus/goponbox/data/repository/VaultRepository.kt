@@ -13,17 +13,20 @@ import androidx.core.content.FileProvider
 import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.security.CryptoEngine
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 /**
@@ -93,6 +96,64 @@ class VaultRepository internal constructor(
      * Observes all encrypted vault items ordered newest-first.
      */
     fun observeVaultFiles(): Flow<List<VaultFileEntity>> = vaultDao.getAllFiles()
+
+    /**
+     * Returns a point-in-time snapshot of all persisted vault entries on [ioDispatcher].
+     */
+    suspend fun getVaultFilesSnapshot(): List<VaultFileEntity> = withContext(ioDispatcher) {
+        vaultDao.getAllFiles().first()
+    }
+
+    /**
+     * Encrypts raw decrypted [payload] directly into `filesDir/vault_blobs/<id>.dat` under the
+     * device Keystore master key and persists Room metadata without touching `cacheDir`.
+     */
+    suspend fun importDecryptedBytes(
+        originalName: String,
+        mimeType: String,
+        payload: ByteArray,
+        createdAt: Long = System.currentTimeMillis()
+    ): VaultFileEntity = withContext(ioDispatcher) {
+        var blobFile: File? = null
+        try {
+            if (!vaultBlobsDir.exists() && !vaultBlobsDir.mkdirs()) {
+                throw IllegalStateException("Failed to create private vault directory.")
+            }
+
+            val id = UUID.randomUUID().toString()
+            val encryptedFileName = "$id.dat"
+            val targetBlob = File(vaultBlobsDir, encryptedFileName)
+            blobFile = targetBlob
+
+            ByteArrayInputStream(payload).use { input ->
+                targetBlob.outputStream().use { output ->
+                    cryptoEngine.encryptStream(input, output)
+                }
+            }
+
+            val minEncryptedBytes = CryptoEngine.HEADER_SIZE_BYTES + GCM_TAG_LENGTH_BYTES
+            if (!targetBlob.exists() || targetBlob.length() < minEncryptedBytes) {
+                throw IllegalStateException("Encrypted vault blob verification failed.")
+            }
+
+            val sanitizedName = sanitizeFileName(originalName)
+            val resolvedMime = mimeType.trim().ifBlank { DEFAULT_MIME_TYPE }
+            val entity = VaultFileEntity(
+                id = id,
+                originalName = sanitizedName,
+                mimeType = resolvedMime,
+                encryptedFileName = encryptedFileName,
+                fileSizeBytes = payload.size.toLong(),
+                createdAt = createdAt,
+                sourceUri = null
+            )
+            vaultDao.insertFile(entity)
+            entity
+        } catch (t: Throwable) {
+            blobFile?.let { runCatching { if (it.exists()) it.delete() } }
+            throw t
+        }
+    }
 
     /**
      * Encrypts and stores [uri], verifies the `.dat` blob and Room persistence, and then
@@ -492,6 +553,12 @@ class VaultRepository internal constructor(
         }
         return null
     }
+
+    internal fun openInputStream(uri: Uri): InputStream? =
+        appContext.contentResolver.openInputStream(uri)
+
+    internal fun openOutputStream(uri: Uri): OutputStream? =
+        appContext.contentResolver.openOutputStream(uri)
 
     private fun tryDeleteSourceDocument(contentResolver: ContentResolver, uri: Uri): Boolean {
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) {

@@ -30,6 +30,7 @@ import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.PinSecurityManager
+import com.cactus.goponbox.security.VaultBackupManager
 import com.cactus.goponbox.ui.VaultViewModel
 import com.cactus.goponbox.ui.VaultViewerContent
 import com.cactus.goponbox.ui.VaultViewerFormat
@@ -734,6 +735,123 @@ class VaultEndToEndTest {
 
             controller.pause().stop().destroy()
         } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun gboxBackupExportAndImportPickerLifecyclePreservesUnlockAndRestoresVault() = runTest(testDispatcher) {
+        val backupFile = File(context.cacheDir, "e2e-export-vault.gbox")
+        backupFile.delete()
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            val pdfBytes = "%PDF-1.4\n1 0 obj\nIdentity Payload\n".toByteArray(Charsets.UTF_8)
+            val txtBytes = "Vault recovery instructions — confidential".toByteArray(Charsets.UTF_8)
+            activityViewModel.importDocument(registerSafDocument("b1", "National_ID.pdf", "application/pdf", pdfBytes))
+            activityViewModel.importDocument(registerSafDocument("b2", "Recovery_Notes.txt", "text/plain", txtBytes))
+            assertEquals(2, activityViewModel.uiState.value.files.size)
+
+            // 1. Export backup -> SAF CREATE_DOCUMENT picker keeps vault unlocked across onStop().
+            activityViewModel.requestBackupExport("strong-passphrase-1", "strong-passphrase-1")
+            val exportFileName = activityViewModel.uiState.value.pendingBackupExportFileName
+            assertNotNull(exportFileName)
+            assertTrue(exportFileName!!.startsWith("goponbox-backup-"))
+            assertTrue(exportFileName.endsWith(".gbox"))
+            activityViewModel.consumePendingBackupExportRequest()
+            assertNull(activityViewModel.uiState.value.pendingBackupExportFileName)
+
+            activity.launchBackupExportPicker(exportFileName)
+            val exportPickerRequest = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Backup export picker intent must be launched", exportPickerRequest)
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, exportPickerRequest.intent.action)
+            assertEquals("application/octet-stream", exportPickerRequest.intent.type)
+            assertEquals(exportFileName, exportPickerRequest.intent.getStringExtra(Intent.EXTRA_TITLE))
+
+            controller.pause().stop()
+            assertTrue(
+                "Launching .gbox export picker must keep vault unlocked across onStop()",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            controller.restart().start().resume()
+
+            val backupUri = Uri.fromFile(backupFile)
+            activity.onBackupExportPickerResult(Activity.RESULT_OK, backupUri)
+            assertFalse(activityViewModel.uiState.value.isBackingUp)
+            assertTrue(backupFile.exists())
+            val archiveBytes = backupFile.readBytes()
+            assertTrue("Encrypted .gbox archive must exceed binary header length", archiveBytes.size > 33)
+            assertArrayEquals(VaultBackupManager.MAGIC_BYTES, archiveBytes.copyOfRange(0, 4))
+            assertEquals(VaultBackupManager.FORMAT_VERSION, archiveBytes[4])
+
+            // 2. Wipe existing vault entries, then launch import picker -> preserves unlock across onStop().
+            activityViewModel.uiState.value.files.toList().forEach { entity ->
+                activityViewModel.deleteDocument(entity.id)
+            }
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            activityViewModel.requestBackupImportPicker()
+            assertTrue(activityViewModel.uiState.value.pendingBackupImportPicker)
+            activityViewModel.consumePendingBackupImportPicker()
+            assertFalse(activityViewModel.uiState.value.pendingBackupImportPicker)
+
+            activity.launchBackupImportPicker()
+            val importPickerRequest = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Backup import picker intent must be launched", importPickerRequest)
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, importPickerRequest.intent.action)
+
+            controller.pause().stop()
+            assertTrue(
+                "Launching .gbox import picker must keep vault unlocked across onStop()",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            controller.restart().start().resume()
+
+            activity.onBackupImportPickerResult(backupUri)
+            assertEquals(backupUri, activityViewModel.uiState.value.pendingBackupImportUri)
+
+            // 3. Wrong passphrase rejects restore safely without altering empty vault.
+            activityViewModel.confirmBackupImport("wrong-passphrase")
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            assertEquals(backupUri, activityViewModel.uiState.value.pendingBackupImportUri)
+            activityViewModel.clearMessages()
+
+            // 4. Correct passphrase restores all items with exact decrypted bytes.
+            activityViewModel.confirmBackupImport("strong-passphrase-1")
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertNull(activityViewModel.uiState.value.pendingBackupImportUri)
+            assertFalse(activityViewModel.uiState.value.isRestoringBackup)
+
+            val restoredFiles = activityViewModel.uiState.value.files
+            assertEquals(2, restoredFiles.size)
+            val restoredPdf = restoredFiles.first { it.originalName == "National_ID.pdf" }
+            val restoredTxt = restoredFiles.first { it.originalName == "Recovery_Notes.txt" }
+            assertArrayEquals(pdfBytes, repository.decryptDocumentBytes(restoredPdf.id))
+            assertArrayEquals(txtBytes, repository.decryptDocumentBytes(restoredTxt.id))
+
+            activityViewModel.lockVault()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.pendingBackupImportUri)
+            assertNull(activityViewModel.uiState.value.pendingBackupExportFileName)
+
+            controller.pause().stop().destroy()
+        } finally {
+            backupFile.delete()
             MainActivity.viewModelFactoryOverride = null
         }
     }

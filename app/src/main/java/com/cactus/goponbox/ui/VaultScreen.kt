@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
@@ -164,6 +165,10 @@ fun VaultRootScreen(
     onSetVaultPin: (String, String) -> Unit = { _, _ -> },
     onRemoveVaultPin: () -> Unit = {},
     onConsumePinSettingsRequest: () -> Unit = {},
+    onRequestBackupExport: (String, String) -> Unit = { _, _ -> },
+    onRequestBackupImportPicker: () -> Unit = {},
+    onConfirmBackupImport: (String) -> Unit = {},
+    onCancelBackupImport: () -> Unit = {},
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onImportClick: () -> Unit,
@@ -210,6 +215,10 @@ fun VaultRootScreen(
                     onSetVaultPin = onSetVaultPin,
                     onRemoveVaultPin = onRemoveVaultPin,
                     onConsumePinSettingsRequest = onConsumePinSettingsRequest,
+                    onRequestBackupExport = onRequestBackupExport,
+                    onRequestBackupImportPicker = onRequestBackupImportPicker,
+                    onConfirmBackupImport = onConfirmBackupImport,
+                    onCancelBackupImport = onCancelBackupImport,
                     onClearMessages = onClearMessages
                 )
             }
@@ -625,11 +634,16 @@ private fun UnlockedVaultScreen(
     onSetVaultPin: (String, String) -> Unit,
     onRemoveVaultPin: () -> Unit,
     onConsumePinSettingsRequest: () -> Unit,
+    onRequestBackupExport: (String, String) -> Unit,
+    onRequestBackupImportPicker: () -> Unit,
+    onConfirmBackupImport: (String) -> Unit,
+    onCancelBackupImport: () -> Unit,
     onClearMessages: () -> Unit
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var showPinSecurityDialog by remember { mutableStateOf(false) }
+    var showBackupRestoreDialog by remember { mutableStateOf(false) }
     val filteredFiles = uiState.filteredFiles
 
     LaunchedEffect(uiState.openPinSettingsRequested) {
@@ -669,6 +683,16 @@ private fun UnlockedVaultScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showBackupRestoreDialog = true },
+                        enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Archive,
+                            contentDescription = "Backup & Restore (.gbox)",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { showPinSecurityDialog = true }) {
                         Icon(
                             imageVector = Icons.Rounded.Key,
@@ -700,7 +724,11 @@ private fun UnlockedVaultScreen(
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
-                onClick = { if (!uiState.isImporting && !uiState.isRestoring) onImportClick() },
+                onClick = {
+                    if (!uiState.isImporting && !uiState.isRestoring && !uiState.isBackingUp && !uiState.isRestoringBackup) {
+                        onImportClick()
+                    }
+                },
                 containerColor = Emerald500,
                 contentColor = Emerald950,
                 icon = {
@@ -761,7 +789,9 @@ private fun UnlockedVaultScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            val feedbackText = uiState.errorMessage ?: uiState.statusMessage
+            val feedbackText = uiState.errorMessage
+                ?: uiState.statusMessage
+                ?: if (uiState.isBackingUp) "Encrypting & writing .gbox backup..." else null
             val isErrorFeedback = uiState.errorMessage != null
             if (!feedbackText.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(12.dp))
@@ -929,6 +959,279 @@ private fun UnlockedVaultScreen(
             }
         )
     }
+
+    if (showBackupRestoreDialog) {
+        BackupRestoreDialog(
+            fileCount = uiState.files.size,
+            onDismiss = { showBackupRestoreDialog = false },
+            onExportClick = { passphrase, confirm ->
+                showBackupRestoreDialog = false
+                onRequestBackupExport(passphrase, confirm)
+            },
+            onImportClick = {
+                showBackupRestoreDialog = false
+                onRequestBackupImportPicker()
+            }
+        )
+    }
+
+    if (uiState.pendingBackupImportUri != null) {
+        BackupPassphraseImportDialog(
+            isRestoring = uiState.isRestoringBackup,
+            errorMessage = uiState.errorMessage,
+            onDismiss = onCancelBackupImport,
+            onConfirm = onConfirmBackupImport
+        )
+    }
+}
+
+@Composable
+private fun BackupRestoreDialog(
+    fileCount: Int,
+    onDismiss: () -> Unit,
+    onExportClick: (String, String) -> Unit,
+    onImportClick: () -> Unit
+) {
+    var isExportTab by remember { mutableStateOf(true) }
+    var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    val wipeAndDismiss = {
+        passphrase = ""
+        confirmPassphrase = ""
+        localError = null
+        onDismiss()
+    }
+
+    AlertDialog(
+        onDismissRequest = wipeAndDismiss,
+        title = { Text("Encrypted Vault Backup (.gbox)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isExportTab) {
+                        Button(
+                            onClick = {
+                                isExportTab = true
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Export")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                isExportTab = false
+                                passphrase = ""
+                                confirmPassphrase = ""
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Import")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                isExportTab = true
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Export")
+                        }
+                        Button(
+                            onClick = {
+                                isExportTab = false
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Import")
+                        }
+                    }
+                }
+
+                if (isExportTab) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = "$fileCount file${if (fileCount == 1) "" else "s"} • PBKDF2 + AES-256-GCM",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = {
+                            passphrase = it
+                            localError = null
+                        },
+                        label = { Text("Backup passphrase (min 6 chars)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = confirmPassphrase,
+                        onValueChange = {
+                            confirmPassphrase = it
+                            localError = null
+                        },
+                        label = { Text("Confirm passphrase") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    localError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Select a .gbox encrypted backup file from device storage. You will enter its passphrase to decrypt and re-encrypt items under this device's Keystore key.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (isExportTab) {
+                TextButton(
+                    onClick = {
+                        when {
+                            passphrase.length < VaultViewModel.MIN_BACKUP_PASSPHRASE_LENGTH ->
+                                localError = "Passphrase must be at least ${VaultViewModel.MIN_BACKUP_PASSPHRASE_LENGTH} characters."
+                            passphrase != confirmPassphrase ->
+                                localError = "Passphrase confirmation does not match."
+                            else -> {
+                                val pass = passphrase
+                                val confirm = confirmPassphrase
+                                passphrase = ""
+                                confirmPassphrase = ""
+                                localError = null
+                                onExportClick(pass, confirm)
+                            }
+                        }
+                    }
+                ) {
+                    Text("Export .gbox", color = MaterialTheme.colorScheme.primary)
+                }
+            } else {
+                TextButton(onClick = onImportClick) {
+                    Text("Select .gbox File", color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = wipeAndDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun BackupPassphraseImportDialog(
+    isRestoring: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var passphrase by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isRestoring) {
+                passphrase = ""
+                onDismiss()
+            }
+        },
+        title = { Text("Decrypt .gbox Backup") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Enter the passphrase that protects this .gbox backup archive.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    enabled = !isRestoring,
+                    label = { Text("Backup passphrase") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (isRestoring) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Decrypting and restoring files...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isRestoring && passphrase.isNotEmpty(),
+                onClick = {
+                    val pass = passphrase
+                    passphrase = ""
+                    onConfirm(pass)
+                }
+            ) {
+                Text("Decrypt & Restore", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isRestoring,
+                onClick = {
+                    passphrase = ""
+                    onDismiss()
+                }
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable
