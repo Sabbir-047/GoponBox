@@ -53,6 +53,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +62,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -172,6 +174,9 @@ fun VaultRootScreen(
     onPinSubmit: () -> Unit = {},
     onSetVaultPin: (String, String) -> Unit = { _, _ -> },
     onRemoveVaultPin: () -> Unit = {},
+    onSetDecoyPin: (String, String) -> Unit = { _, _ -> },
+    onRemoveDecoyPin: () -> Unit = {},
+    onSetPanicLockEnabled: (Boolean) -> Unit = {},
     onConsumePinSettingsRequest: () -> Unit = {},
     onRequestBackupExport: (String, String) -> Unit = { _, _ -> },
     onRequestBackupImportPicker: () -> Unit = {},
@@ -234,6 +239,9 @@ fun VaultRootScreen(
                     onDeleteDocument = onDeleteDocument,
                     onSetVaultPin = onSetVaultPin,
                     onRemoveVaultPin = onRemoveVaultPin,
+                    onSetDecoyPin = onSetDecoyPin,
+                    onRemoveDecoyPin = onRemoveDecoyPin,
+                    onSetPanicLockEnabled = onSetPanicLockEnabled,
                     onConsumePinSettingsRequest = onConsumePinSettingsRequest,
                     onRequestBackupExport = onRequestBackupExport,
                     onRequestBackupImportPicker = onRequestBackupImportPicker,
@@ -666,6 +674,9 @@ private fun UnlockedVaultScreen(
     onDeleteDocument: (String) -> Unit,
     onSetVaultPin: (String, String) -> Unit,
     onRemoveVaultPin: () -> Unit,
+    onSetDecoyPin: (String, String) -> Unit,
+    onRemoveDecoyPin: () -> Unit,
+    onSetPanicLockEnabled: (Boolean) -> Unit,
     onConsumePinSettingsRequest: () -> Unit,
     onRequestBackupExport: (String, String) -> Unit,
     onRequestBackupImportPicker: () -> Unit,
@@ -1115,7 +1126,11 @@ private fun UnlockedVaultScreen(
 
     if (showPinSecurityDialog) {
         VaultPinSecurityDialog(
+            isUnlocked = uiState.isUnlocked,
+            isDecoySession = uiState.isDecoySession,
             isPinConfigured = uiState.isPinConfigured,
+            isDecoyPinConfigured = uiState.isDecoyPinConfigured,
+            isPanicLockEnabled = uiState.isPanicLockEnabled,
             onDismiss = { showPinSecurityDialog = false },
             onSavePin = { newPin, confirmPin ->
                 onSetVaultPin(newPin, confirmPin)
@@ -1124,7 +1139,16 @@ private fun UnlockedVaultScreen(
             onRemovePin = {
                 onRemoveVaultPin()
                 showPinSecurityDialog = false
-            }
+            },
+            onSaveDecoyPin = { decoyPin, confirmPin ->
+                onSetDecoyPin(decoyPin, confirmPin)
+                showPinSecurityDialog = false
+            },
+            onRemoveDecoyPin = {
+                onRemoveDecoyPin()
+                showPinSecurityDialog = false
+            },
+            onTogglePanicLock = onSetPanicLockEnabled
         )
     }
 
@@ -1404,18 +1428,29 @@ private fun BackupPassphraseImportDialog(
 
 @Composable
 private fun VaultPinSecurityDialog(
+    isUnlocked: Boolean,
+    isDecoySession: Boolean,
     isPinConfigured: Boolean,
+    isDecoyPinConfigured: Boolean,
+    isPanicLockEnabled: Boolean,
     onDismiss: () -> Unit,
     onSavePin: (String, String) -> Unit,
-    onRemovePin: () -> Unit
+    onRemovePin: () -> Unit,
+    onSaveDecoyPin: (String, String) -> Unit,
+    onRemoveDecoyPin: () -> Unit,
+    onTogglePanicLock: (Boolean) -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
+    var decoyPin by remember { mutableStateOf("") }
+    var confirmDecoyPin by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
 
     val clearAndDismiss = {
         newPin = ""
         confirmPin = ""
+        decoyPin = ""
+        confirmDecoyPin = ""
         localError = null
         onDismiss()
     }
@@ -1423,55 +1458,197 @@ private fun VaultPinSecurityDialog(
     AlertDialog(
         onDismissRequest = clearAndDismiss,
         title = {
-            Text(if (isPinConfigured) "Manage Vault PIN" else "Set Custom Vault PIN")
+            Text(if (isPinConfigured) "Security & Vault PIN" else "Security Settings")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = if (isPinConfigured) {
-                            "PIN Active • PBKDF2 + Keystore AES-256-GCM"
-                        } else {
-                            "Optional 4–6 Digit Vault Unlock PIN"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isPinConfigured) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Face-Down Panic Lock",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Immediately lock vault when device is placed face-down",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = isPanicLockEnabled,
+                            onCheckedChange = onTogglePanicLock
+                        )
+                    }
                 }
 
-                OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { input ->
-                        newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                        localError = null
-                    },
-                    label = { Text("New PIN (4–6 digits)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (isUnlocked && !isDecoySession) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = if (isPinConfigured) {
+                                "Primary PIN Active • PBKDF2 + Keystore AES-256-GCM"
+                            } else {
+                                "Optional 4–6 Digit Primary Vault PIN"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isPinConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
 
-                OutlinedTextField(
-                    value = confirmPin,
-                    onValueChange = { input ->
-                        confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                        localError = null
-                    },
-                    label = { Text("Confirm PIN") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { input ->
+                            newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                            localError = null
+                        },
+                        label = { Text("Primary PIN (4–6 digits)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { input ->
+                            confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                            localError = null
+                        },
+                        label = { Text("Confirm Primary PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = if (isDecoyPinConfigured) {
+                                "Decoy Vault PIN Active • Opens Isolated Decoy Space"
+                            } else {
+                                "Optional 4–6 Digit Decoy Vault PIN"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isDecoyPinConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    if (!isPinConfigured) {
+                        Text(
+                            text = "Set a primary Vault PIN above before enabling a Decoy PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = decoyPin,
+                            onValueChange = { input ->
+                                decoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                localError = null
+                            },
+                            label = { Text("Decoy PIN (4–6 digits)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = confirmDecoyPin,
+                            onValueChange = { input ->
+                                confirmDecoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                localError = null
+                            },
+                            label = { Text("Confirm Decoy PIN") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    when {
+                                        decoyPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                            localError = "Decoy PIN must be 4 to 6 digits."
+                                        decoyPin != confirmDecoyPin ->
+                                            localError = "Decoy PIN entries do not match."
+                                        else -> {
+                                            val pin = decoyPin
+                                            val confirm = confirmDecoyPin
+                                            decoyPin = ""
+                                            confirmDecoyPin = ""
+                                            localError = null
+                                            onSaveDecoyPin(pin, confirm)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(if (isDecoyPinConfigured) "Update Decoy" else "Save Decoy PIN")
+                            }
+                            if (isDecoyPinConfigured) {
+                                TextButton(
+                                    onClick = {
+                                        decoyPin = ""
+                                        confirmDecoyPin = ""
+                                        localError = null
+                                        onRemoveDecoyPin()
+                                    }
+                                ) {
+                                    Text("Remove Decoy", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Vault security settings remain locked in this session.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 localError?.let { message ->
                     Text(
@@ -1483,37 +1660,41 @@ private fun VaultPinSecurityDialog(
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    when {
-                        newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
-                            localError = "PIN must be 4 to 6 digits."
-                        newPin != confirmPin ->
-                            localError = "PIN entries do not match."
-                        else -> {
-                            val pin = newPin
-                            val confirm = confirmPin
-                            newPin = ""
-                            confirmPin = ""
-                            localError = null
-                            onSavePin(pin, confirm)
+            if (isUnlocked && !isDecoySession) {
+                TextButton(
+                    onClick = {
+                        when {
+                            newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                localError = "PIN must be 4 to 6 digits."
+                            newPin != confirmPin ->
+                                localError = "PIN entries do not match."
+                            else -> {
+                                val pin = newPin
+                                val confirm = confirmPin
+                                newPin = ""
+                                confirmPin = ""
+                                localError = null
+                                onSavePin(pin, confirm)
+                            }
                         }
                     }
+                ) {
+                    Text(
+                        text = if (isPinConfigured) "Update PIN" else "Save PIN",
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
-            ) {
-                Text(
-                    text = if (isPinConfigured) "Update PIN" else "Save PIN",
-                    color = MaterialTheme.colorScheme.primary
-                )
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (isPinConfigured) {
+                if (isUnlocked && !isDecoySession && isPinConfigured) {
                     TextButton(
                         onClick = {
                             newPin = ""
                             confirmPin = ""
+                            decoyPin = ""
+                            confirmDecoyPin = ""
                             localError = null
                             onRemovePin()
                         }
@@ -1522,7 +1703,7 @@ private fun VaultPinSecurityDialog(
                     }
                 }
                 TextButton(onClick = clearAndDismiss) {
-                    Text("Cancel")
+                    Text(if (isUnlocked && !isDecoySession) "Cancel" else "Done")
                 }
             }
         }

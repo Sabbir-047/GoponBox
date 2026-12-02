@@ -107,18 +107,19 @@ class VaultBackupManager(
      */
     suspend fun exportBackup(
         passphrase: CharArray,
-        outputStream: OutputStream
+        outputStream: OutputStream,
+        isDecoy: Boolean = false
     ): BackupExportResult = withContext(ioDispatcher) {
         require(passphrase.isNotEmpty()) { "Backup passphrase must not be empty." }
 
-        val items = repository.getVaultFilesSnapshot()
+        val items = repository.getVaultFilesSnapshot(isDecoy = isDecoy)
         val zipBuffer = ByteArrayOutputStream()
         val manifestItems = JSONArray()
 
         ZipOutputStream(zipBuffer).use { zipOut ->
             items.forEachIndexed { index, entity ->
                 val entryName = "$ITEMS_ZIP_PREFIX${index}_${sanitizeEntrySegment(entity.id)}"
-                val decryptedBytes = repository.decryptDocumentBytes(entity.id)
+                val decryptedBytes = repository.decryptDocumentBytes(entity.id, isDecoy = isDecoy)
                 try {
                     zipOut.putNextEntry(ZipEntry(entryName))
                     zipOut.write(decryptedBytes)
@@ -203,7 +204,8 @@ class VaultBackupManager(
      */
     suspend fun importBackup(
         passphrase: CharArray,
-        inputStream: InputStream
+        inputStream: InputStream,
+        isDecoy: Boolean = false
     ): BackupImportResult = withContext(ioDispatcher) {
         if (passphrase.isEmpty()) {
             throw InvalidBackupPassphraseException("Backup passphrase must not be empty.")
@@ -260,7 +262,7 @@ class VaultBackupManager(
                 throw CorruptedBackupException("Failed to decrypt .gbox payload: ${e.message}", e)
             }
 
-            unpackAndRestoreEntries(plaintextZip)
+            unpackAndRestoreEntries(plaintextZip, isDecoy = isDecoy)
         } catch (e: CancellationException) {
             throw e
         } catch (e: VaultBackupException) {
@@ -274,7 +276,10 @@ class VaultBackupManager(
         }
     }
 
-    private suspend fun unpackAndRestoreEntries(zipBytes: ByteArray): BackupImportResult {
+    private suspend fun unpackAndRestoreEntries(
+        zipBytes: ByteArray,
+        isDecoy: Boolean
+    ): BackupImportResult {
         var manifestBytes: ByteArray? = null
         val payloadByEntry = mutableMapOf<String, ByteArray>()
 
@@ -303,7 +308,7 @@ class VaultBackupManager(
                 ?: throw CorruptedBackupException("Backup archive missing $MANIFEST_ENTRY_NAME.")
 
             val manifestEntries = parseManifestEntries(rawManifest)
-            val existingSignatures = repository.getVaultFilesSnapshot()
+            val existingSignatures = repository.getVaultFilesSnapshot(isDecoy = isDecoy)
                 .mapTo(mutableSetOf()) { it.toDuplicateSignature() }
 
             var imported = 0
@@ -335,7 +340,8 @@ class VaultBackupManager(
                     payload = payload,
                     createdAt = entry.addedAt,
                     folderName = entry.folderName,
-                    isNote = entry.isNote
+                    isNote = entry.isNote,
+                    isDecoy = isDecoy
                 )
                 existingSignatures.add(saved.toDuplicateSignature())
                 imported++

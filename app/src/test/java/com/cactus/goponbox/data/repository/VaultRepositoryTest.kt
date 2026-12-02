@@ -552,6 +552,50 @@ class VaultRepositoryTest {
         assertNull(byBlob["corrupted-blob.dat"])
     }
 
+    @Test
+    fun decoyStorageIsIsolatedFromPrimaryItemsFoldersAndRecovery() = runTest {
+        val realDoc = repository.importFromUri(
+            uri = createSourceUri("RealSecret.pdf", "%PDF-1.4\nReal".toByteArray()),
+            displayNameOverride = "RealSecret.pdf",
+            isDecoy = false
+        ).getOrThrow()
+        repository.createFolder("PrimaryEmpty", isDecoy = false).getOrThrow()
+        repository.updateItemFolder(realDoc.id, "RealFolder", isDecoy = false).getOrThrow()
+
+        val decoyNote = repository.createEncryptedNote(
+            title = "Decoy Note",
+            content = "Just recipes",
+            folderName = "Home",
+            isDecoy = true
+        ).getOrThrow()
+
+        // Primary queries show only real items and real folders.
+        val realFiles = repository.observeVaultFiles(isDecoy = false).first()
+        assertEquals(listOf(realDoc.id), realFiles.map { it.id })
+        assertEquals(listOf("PrimaryEmpty", "RealFolder"), repository.observeFolderNames(isDecoy = false).first())
+
+        // Decoy queries show only decoy items and decoy folders.
+        val decoyFiles = repository.observeVaultFiles(isDecoy = true).first()
+        assertEquals(listOf(decoyNote.id), decoyFiles.map { it.id })
+        assertEquals(listOf("Home"), repository.observeFolderNames(isDecoy = true).first())
+
+        // Cross-mode access attempts fail safely.
+        assertTrue(repository.updateItemFolder(realDoc.id, "Hijacked", isDecoy = true).isFailure)
+        assertTrue(repository.deleteVaultFile(realDoc.id, isDecoy = true).isFailure)
+        assertNotNull(vaultDao.getFileById(realDoc.id))
+
+        // Write an unindexed primary-vault .dat orphan; decoy recovery must skip cleanly (0 recovered),
+        // and primary recovery must recover the orphan without duplicating decoy or real rows.
+        val orphanBytes = "Orphan primary text".toByteArray(Charsets.UTF_8)
+        File(vaultBlobsDir, "orphan01.dat").outputStream().use { out ->
+            testCryptoEngine.encryptStream(ByteArrayInputStream(orphanBytes), out)
+        }
+        assertEquals(0, repository.recoverOrphanedBlobs(isDecoy = true))
+        assertEquals(1, repository.recoverOrphanedBlobs(isDecoy = false))
+        assertEquals(2, repository.getVaultFilesSnapshot(isDecoy = false).size)
+        assertEquals(1, repository.getVaultFilesSnapshot(isDecoy = true).size)
+    }
+
     class DeletableTestProvider : ContentProvider() {
         private data class Entry(
             val name: String,

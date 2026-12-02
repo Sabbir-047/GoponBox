@@ -577,6 +577,66 @@ class VaultViewModelTest {
         assertEquals("Recovered 1 previous vault file", viewModel.uiState.value.statusMessage)
     }
 
+    @Test
+    fun decoyPinUnlocksIsolatedSessionBlocksPinMutationsAndPersistsPanicToggle() = runTest(testDispatcher) {
+        assertTrue(viewModel.uiState.value.isPanicLockEnabled)
+
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1122", "1122")
+        viewModel.setDecoyPin("8899", "8899")
+        assertTrue(viewModel.uiState.value.isDecoyPinConfigured)
+        viewModel.saveNote(title = "Primary Secret", content = "real-secret-body", folderName = "Private")
+        assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
+
+        // Persist panic toggle false and verify fresh ViewModel picks it up.
+        viewModel.setPanicLockEnabled(false)
+        assertFalse(viewModel.uiState.value.isPanicLockEnabled)
+        assertFalse(repository.isPanicLockEnabled())
+        val secondaryStore = ViewModelStore()
+        try {
+            val reloadedVm = ViewModelProvider(
+                secondaryStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher
+                )
+            )[VaultViewModel::class.java]
+            assertFalse(reloadedVm.uiState.value.isPanicLockEnabled)
+        } finally {
+            secondaryStore.clear()
+        }
+        viewModel.setPanicLockEnabled(true)
+
+        // Lock and unlock with Decoy PIN -> enters isolated decoy session.
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        viewModel.unlockWithPin("8899")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue(viewModel.uiState.value.files.isEmpty())
+        assertTrue(viewModel.uiState.value.availableFolders.isEmpty())
+
+        // PIN/Decoy setup/removal mutations are blocked while unlocked in decoy mode.
+        viewModel.setDecoyPin("5566", "5566")
+        assertNotNull(viewModel.uiState.value.errorMessage)
+        viewModel.removeVaultPin()
+        assertTrue(pinSecurityManager.isPinConfigured())
+
+        // Notes created in decoy mode appear only in decoy mode and disappear on lock/primary unlock.
+        viewModel.saveNote(title = "Decoy Shopping", content = "bananas", folderName = "Groceries")
+        assertEquals(listOf("Decoy Shopping"), viewModel.uiState.value.files.map { it.originalName })
+
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isDecoySession)
+
+        viewModel.unlockWithPin("1122")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
+        assertEquals(listOf("Private"), viewModel.uiState.value.availableFolders)
+    }
+
     class TestDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 

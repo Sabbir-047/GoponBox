@@ -285,6 +285,74 @@ class VaultDatabaseTest {
             migratedFromV3.close()
             context.deleteDatabase(v3DbName)
         }
+
+        // Step C: Build a raw v4 SQLite database without isDecoy column and upgrade v4 -> v5 via MIGRATION_4_5.
+        val v4DbName = "migration_test_v4_vault.db"
+        context.deleteDatabase(v4DbName)
+        val v4File = context.getDatabasePath(v4DbName)
+        v4File.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(v4File, null).use { sqlDb ->
+            sqlDb.execSQL(
+                """
+                CREATE TABLE vault_files (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    originalName TEXT NOT NULL,
+                    mimeType TEXT NOT NULL,
+                    encryptedFileName TEXT NOT NULL,
+                    fileSizeBytes INTEGER NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    sourceUri TEXT DEFAULT NULL,
+                    folderName TEXT DEFAULT NULL,
+                    isNote INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+            sqlDb.execSQL(
+                "CREATE TABLE vault_folders (name TEXT NOT NULL PRIMARY KEY, createdAt INTEGER NOT NULL)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_folders (name, createdAt) VALUES ('Identity', 1700000300000)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_files (id, originalName, mimeType, encryptedFileName, fileSizeBytes, createdAt, sourceUri, folderName, isNote) " +
+                    "VALUES ('v4-doc', 'NationalID.pdf', 'application/pdf', 'v4-doc.dat', 512, 1700000300000, NULL, 'Identity', 0)"
+            )
+            sqlDb.version = 4
+        }
+
+        val migratedFromV4 = Room.databaseBuilder(context, VaultDatabase::class.java, v4DbName)
+            .addMigrations(*VaultDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val v4Row = migratedFromV4.vaultDao().getFileById("v4-doc")
+            assertNotNull(v4Row)
+            assertEquals("NationalID.pdf", v4Row?.originalName)
+            assertFalse(v4Row?.isDecoy ?: true)
+            assertEquals(listOf("Identity"), migratedFromV4.vaultDao().observeFolderNames(isDecoy = false).first())
+            assertTrue(migratedFromV4.vaultDao().observeFolderNames(isDecoy = true).first().isEmpty())
+
+            // Inserting a decoy row keeps primary and decoy queries completely isolated.
+            val decoyRow = VaultFileEntity(
+                id = "decoy-1",
+                originalName = "ShoppingList.txt",
+                mimeType = "text/plain",
+                encryptedFileName = "decoy-1.dat",
+                fileSizeBytes = 24L,
+                createdAt = 1700000400000L,
+                folderName = "Errands",
+                isNote = true,
+                isDecoy = true
+            )
+            migratedFromV4.vaultDao().insertFile(decoyRow)
+            assertEquals(listOf("v4-doc"), migratedFromV4.vaultDao().observeFilesByMode(isDecoy = false).first().map { it.id })
+            assertEquals(listOf("decoy-1"), migratedFromV4.vaultDao().observeFilesByMode(isDecoy = true).first().map { it.id })
+            assertEquals(listOf("Identity"), migratedFromV4.vaultDao().observeFolderNames(isDecoy = false).first())
+            assertEquals(listOf("Errands"), migratedFromV4.vaultDao().observeFolderNames(isDecoy = true).first())
+        } finally {
+            migratedFromV4.close()
+            context.deleteDatabase(v4DbName)
+        }
     }
 }
 

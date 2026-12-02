@@ -12,6 +12,7 @@ import com.cactus.goponbox.security.BiometricAuthResult
 import com.cactus.goponbox.security.CorruptedBackupException
 import com.cactus.goponbox.security.InvalidBackupPassphraseException
 import com.cactus.goponbox.security.PinSecurityManager
+import com.cactus.goponbox.security.PinUnlockMode
 import com.cactus.goponbox.security.PinVerificationResult
 import com.cactus.goponbox.security.VaultBackupManager
 import java.io.FileNotFoundException
@@ -21,11 +22,15 @@ import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,6 +40,7 @@ import kotlinx.coroutines.withContext
  * document import (with best-effort source deletion), decrypted device restore export, search
  * filtering, and secure temp cache cleanup.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class VaultViewModel(
     private val repository: VaultRepository,
     private val biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
@@ -43,36 +49,47 @@ class VaultViewModel(
     private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(VaultUiState())
+    private val _uiState = MutableStateFlow(
+        VaultUiState(isPanicLockEnabled = repository.isPanicLockEnabled())
+    )
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
     private var cooldownTickerJob: Job? = null
     private var pendingExportPassphrase: CharArray? = null
 
     init {
+        val modeFlow = uiState.map { it.isDecoySession }.distinctUntilChanged()
         viewModelScope.launch {
-            repository.observeVaultFiles().collect { files ->
+            modeFlow.flatMapLatest { isDecoy ->
+                repository.observeVaultFiles(isDecoy = isDecoy)
+            }.collect { files ->
                 _uiState.update { state ->
                     state.copy(
                         files = files,
                         selectedFolder = resolveRetainedFolderFilter(
                             selectedFolder = state.selectedFolder,
                             persistedFolders = state.folders,
-                            files = files
+                            decoySessionFolders = state.decoySessionFolders,
+                            files = files,
+                            isDecoy = state.isDecoySession
                         )
                     )
                 }
             }
         }
         viewModelScope.launch {
-            repository.observeFolderNames().collect { folderNames ->
+            modeFlow.flatMapLatest { isDecoy ->
+                repository.observeFolderNames(isDecoy = isDecoy)
+            }.collect { folderNames ->
                 _uiState.update { state ->
                     state.copy(
                         folders = folderNames,
                         selectedFolder = resolveRetainedFolderFilter(
                             selectedFolder = state.selectedFolder,
                             persistedFolders = folderNames,
-                            files = state.files
+                            decoySessionFolders = state.decoySessionFolders,
+                            files = state.files,
+                            isDecoy = state.isDecoySession
                         )
                     )
                 }
@@ -84,12 +101,16 @@ class VaultViewModel(
     private fun resolveRetainedFolderFilter(
         selectedFolder: String?,
         persistedFolders: List<String>,
-        files: List<VaultFileEntity>
+        decoySessionFolders: List<String>,
+        files: List<VaultFileEntity>,
+        isDecoy: Boolean
     ): String? {
         if (selectedFolder == null || selectedFolder == VaultUiState.NOTES_FILTER_TOKEN) {
             return selectedFolder
         }
-        val existsInVault = selectedFolder in persistedFolders || files.any { it.folderName == selectedFolder }
+        val existsInVault = selectedFolder in persistedFolders ||
+            (isDecoy && selectedFolder in decoySessionFolders) ||
+            files.any { it.folderName == selectedFolder }
         return if (existsInVault) selectedFolder else null
     }
 
@@ -121,18 +142,23 @@ class VaultViewModel(
     /**
      * Unlocks the vault UI after cryptographic/biometric or custom PIN authentication succeeds.
      */
-    fun onAuthenticationSucceeded(openPinSettings: Boolean = false) {
+    fun onAuthenticationSucceeded(
+        openPinSettings: Boolean = false,
+        isDecoySession: Boolean = false
+    ) {
         cooldownTickerJob?.cancel()
         cooldownTickerJob = null
         _uiState.update {
             it.copy(
                 isUnlocked = true,
+                isDecoySession = isDecoySession,
                 isPinEntryMode = false,
                 enteredPin = "",
                 pinFailedAttempts = 0,
                 pinCooldownRemainingSeconds = 0,
                 isVerifyingPin = false,
-                openPinSettingsRequested = openPinSettings,
+                openPinSettingsRequested = openPinSettings && !isDecoySession,
+                decoySessionFolders = emptyList(),
                 errorMessage = null
             )
         }
@@ -143,21 +169,23 @@ class VaultViewModel(
                 }
                 refreshPinState()
             }
-            val recoveredCount = try {
-                repository.recoverOrphanedBlobs()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                0
-            }
-            if (recoveredCount > 0 && _uiState.value.isUnlocked) {
-                _uiState.update { state ->
-                    if (!state.isUnlocked || state.statusMessage != null) {
-                        state
-                    } else {
-                        state.copy(
-                            statusMessage = "Recovered $recoveredCount previous vault file${if (recoveredCount == 1) "" else "s"}"
-                        )
+            if (!isDecoySession) {
+                val recoveredCount = try {
+                    repository.recoverOrphanedBlobs(isDecoy = false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    0
+                }
+                if (recoveredCount > 0 && _uiState.value.isUnlocked && !_uiState.value.isDecoySession) {
+                    _uiState.update { state ->
+                        if (!state.isUnlocked || state.isDecoySession || state.statusMessage != null) {
+                            state
+                        } else {
+                            state.copy(
+                                statusMessage = "Recovered $recoveredCount previous vault file${if (recoveredCount == 1) "" else "s"}"
+                            )
+                        }
                     }
                 }
             }
@@ -274,8 +302,11 @@ class VaultViewModel(
                 // Never retain submitted candidate digits in UI state after verification.
                 _uiState.update { it.copy(enteredPin = "", isVerifyingPin = false) }
                 when (result) {
-                    is PinVerificationResult.Success -> {
-                        onAuthenticationSucceeded(openPinSettings = false)
+                    is PinVerificationResult.Unlocked -> {
+                        onAuthenticationSucceeded(
+                            openPinSettings = false,
+                            isDecoySession = result.mode == PinUnlockMode.VALID_DECOY
+                        )
                     }
                     is PinVerificationResult.InvalidFormat -> {
                         onAuthenticationFailed(result.reason)
@@ -331,10 +362,10 @@ class VaultViewModel(
     }
 
     /**
-     * Configures or updates the 4–6 digit custom vault PIN while unlocked.
+     * Configures or updates the 4–6 digit custom vault PIN while unlocked in primary mode.
      */
     fun setVaultPin(newPin: String, confirmPin: String) {
-        if (!_uiState.value.isUnlocked) {
+        if (!_uiState.value.isUnlocked || _uiState.value.isDecoySession) {
             _uiState.update {
                 it.copy(errorMessage = "Vault is locked. Authenticate before configuring PIN.")
             }
@@ -359,14 +390,15 @@ class VaultViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
             try {
-                val wasConfigured = withContext(ioDispatcher) {
+                val (wasConfigured, decoyConfigured) = withContext(ioDispatcher) {
                     val existing = manager.isPinConfigured()
                     manager.setPin(newPin)
-                    existing
+                    existing to manager.isDecoyPinConfigured()
                 }
                 _uiState.update {
                     it.copy(
                         isPinConfigured = true,
+                        isDecoyPinConfigured = decoyConfigured,
                         pinFailedAttempts = 0,
                         pinCooldownRemainingSeconds = 0,
                         statusMessage = if (wasConfigured) {
@@ -387,10 +419,10 @@ class VaultViewModel(
     }
 
     /**
-     * Removes the configured custom vault PIN while unlocked.
+     * Removes the configured custom vault PIN (and any linked decoy PIN) while unlocked in primary mode.
      */
     fun removeVaultPin() {
-        if (!_uiState.value.isUnlocked) {
+        if (!_uiState.value.isUnlocked || _uiState.value.isDecoySession) {
             _uiState.update {
                 it.copy(errorMessage = "Vault is locked. Authenticate before removing PIN.")
             }
@@ -409,6 +441,7 @@ class VaultViewModel(
             _uiState.update {
                 it.copy(
                     isPinConfigured = false,
+                    isDecoyPinConfigured = false,
                     isPinEntryMode = false,
                     enteredPin = "",
                     pinFailedAttempts = 0,
@@ -417,6 +450,107 @@ class VaultViewModel(
                     statusMessage = "Custom vault PIN removed."
                 )
             }
+        }
+    }
+
+    /**
+     * Configures or updates the 4–6 digit Decoy Vault PIN while unlocked in primary mode (`!isDecoySession`).
+     */
+    fun setDecoyPin(decoyPin: String, confirmPin: String) {
+        if (!_uiState.value.isUnlocked || _uiState.value.isDecoySession) {
+            _uiState.update {
+                it.copy(errorMessage = "Decoy PIN settings are unavailable right now.")
+            }
+            return
+        }
+        val manager = pinSecurityManager
+        if (manager == null) {
+            _uiState.update { it.copy(errorMessage = "Custom vault PIN manager is unavailable.") }
+            return
+        }
+
+        val formatError = manager.validatePinFormat(decoyPin)
+        if (formatError != null) {
+            _uiState.update { it.copy(errorMessage = formatError) }
+            return
+        }
+        if (decoyPin != confirmPin) {
+            _uiState.update { it.copy(errorMessage = "Decoy PIN confirmation does not match.") }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            try {
+                val wasConfigured = withContext(ioDispatcher) {
+                    val existing = manager.isDecoyPinConfigured()
+                    manager.setDecoyPin(decoyPin)
+                    existing
+                }
+                _uiState.update {
+                    it.copy(
+                        isDecoyPinConfigured = true,
+                        statusMessage = if (wasConfigured) {
+                            "Decoy vault PIN updated."
+                        } else {
+                            "Decoy vault PIN enabled."
+                        }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(errorMessage = t.message ?: "Failed to save decoy PIN.")
+                }
+            }
+        }
+    }
+
+    /**
+     * Removes the configured Decoy Vault PIN while keeping the primary PIN intact.
+     */
+    fun removeDecoyPin() {
+        if (!_uiState.value.isUnlocked || _uiState.value.isDecoySession) {
+            _uiState.update {
+                it.copy(errorMessage = "Decoy PIN settings are unavailable right now.")
+            }
+            return
+        }
+        val manager = pinSecurityManager
+        if (manager == null) {
+            _uiState.update { it.copy(errorMessage = "Custom vault PIN manager is unavailable.") }
+            return
+        }
+
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                manager.clearDecoyPin()
+            }
+            _uiState.update {
+                it.copy(
+                    isDecoyPinConfigured = false,
+                    errorMessage = null,
+                    statusMessage = "Decoy vault PIN removed."
+                )
+            }
+        }
+    }
+
+    /**
+     * Persists the Face-Down Panic Lock preference cleanly across sessions.
+     */
+    fun setPanicLockEnabled(enabled: Boolean) {
+        repository.setPanicLockEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isPanicLockEnabled = enabled,
+                statusMessage = if (enabled) {
+                    "Face-down panic lock enabled."
+                } else {
+                    "Face-down panic lock disabled."
+                }
+            )
         }
     }
 
@@ -440,10 +574,12 @@ class VaultViewModel(
         _uiState.update {
             it.copy(
                 isUnlocked = false,
+                isDecoySession = false,
                 isPinEntryMode = false,
                 enteredPin = "",
                 isVerifyingPin = false,
                 openPinSettingsRequested = false,
+                decoySessionFolders = emptyList(),
                 searchQuery = "",
                 selectedFolder = null,
                 noteEditorState = null,
@@ -476,17 +612,26 @@ class VaultViewModel(
     private fun refreshPinState() {
         val manager = pinSecurityManager ?: return
         viewModelScope.launch {
-            val (configured, failedAttempts, remainingMs) = withContext(ioDispatcher) {
-                Triple(
+            val (configured, decoyConfigured, failedAttempts, remainingMs) = withContext(ioDispatcher) {
+                listOf(
                     manager.isPinConfigured(),
+                    manager.isDecoyPinConfigured(),
                     manager.getFailedAttempts(),
                     manager.getCooldownRemainingMillis()
+                )
+            }.let { vals ->
+                Tuple4(
+                    vals[0] as Boolean,
+                    vals[1] as Boolean,
+                    vals[2] as Int,
+                    vals[3] as Long
                 )
             }
             val remainingSeconds = if (remainingMs > 0L) millisToWholeSeconds(remainingMs) else 0
             _uiState.update {
                 it.copy(
                     isPinConfigured = configured,
+                    isDecoyPinConfigured = decoyConfigured,
                     pinFailedAttempts = failedAttempts,
                     pinCooldownRemainingSeconds = remainingSeconds,
                     isPinEntryMode = if (configured) it.isPinEntryMode else false
@@ -497,6 +642,8 @@ class VaultViewModel(
             }
         }
     }
+
+    private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private fun startCooldownTicker() {
         val manager = pinSecurityManager ?: return
@@ -561,13 +708,22 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
-            val result = repository.createFolder(folderName)
+            val result = repository.createFolder(folderName, isDecoy = isDecoySession)
             result.fold(
                 onSuccess = { createdName ->
-                    _uiState.update {
-                        it.copy(statusMessage = "Created folder \"$createdName\".")
+                    _uiState.update { state ->
+                        val nextDecoyFolders = if (isDecoySession) {
+                            (state.decoySessionFolders + createdName).distinct()
+                        } else {
+                            state.decoySessionFolders
+                        }
+                        state.copy(
+                            decoySessionFolders = nextDecoyFolders,
+                            statusMessage = "Created folder \"$createdName\"."
+                        )
                     }
                 },
                 onFailure = { error ->
@@ -590,9 +746,10 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
-            val result = repository.updateItemFolder(documentId, folderName)
+            val result = repository.updateItemFolder(documentId, folderName, isDecoy = isDecoySession)
             result.fold(
                 onSuccess = { assignedFolder ->
                     _uiState.update { state ->
@@ -661,11 +818,12 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
             try {
                 val decodedBody = withContext(ioDispatcher) {
-                    val raw = repository.decryptDocumentBytes(documentId)
+                    val raw = repository.decryptDocumentBytes(documentId, isDecoy = isDecoySession)
                     try {
                         raw.toString(Charsets.UTF_8)
                     } finally {
@@ -728,6 +886,7 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
@@ -737,9 +896,9 @@ class VaultViewModel(
                 )
             }
             val result = if (documentId != null) {
-                repository.updateEncryptedNote(documentId, title, content, folderName)
+                repository.updateEncryptedNote(documentId, title, content, folderName, isDecoy = isDecoySession)
             } else {
-                repository.createEncryptedNote(title, content, folderName)
+                repository.createEncryptedNote(title, content, folderName, isDecoy = isDecoySession)
             }
             result.fold(
                 onSuccess = { savedEntity ->
@@ -800,12 +959,13 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isImporting = true, errorMessage = null, statusMessage = null)
             }
             try {
-                val result = repository.importDocument(uri)
+                val result = repository.importDocument(uri, isDecoy = isDecoySession)
                 result.fold(
                     onSuccess = { outcome ->
                         val name = outcome.document.originalName
@@ -930,6 +1090,7 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -940,7 +1101,7 @@ class VaultViewModel(
                 )
             }
             try {
-                val result = repository.exportDecryptedToUri(documentId, destinationUri)
+                val result = repository.exportDecryptedToUri(documentId, destinationUri, isDecoy = isDecoySession)
                 result.fold(
                     onSuccess = { entity ->
                         _uiState.update {
@@ -997,6 +1158,7 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         val previousViewer = _uiState.value.activeViewerContent
         viewModelScope.launch {
             _uiState.update {
@@ -1014,15 +1176,15 @@ class VaultViewModel(
                     val format = classifyViewerFormat(targetEntity.mimeType, targetEntity.originalName)
                 ) {
                     VaultViewerFormat.IMAGE -> {
-                        val bytes = repository.decryptDocumentBytes(fileId)
+                        val bytes = repository.decryptDocumentBytes(fileId, isDecoy = isDecoySession)
                         VaultViewerContent.ImageContent(targetEntity, bytes)
                     }
                     VaultViewerFormat.PDF -> {
-                        val session = repository.openEphemeralPdf(fileId)
+                        val session = repository.openEphemeralPdf(fileId, isDecoy = isDecoySession)
                         VaultViewerContent.PdfContent(targetEntity, session)
                     }
                     VaultViewerFormat.TEXT -> {
-                        val bytes = repository.decryptDocumentBytes(fileId)
+                        val bytes = repository.decryptDocumentBytes(fileId, isDecoy = isDecoySession)
                         val preview = try {
                             decodeTextPreview(bytes)
                         } finally {
@@ -1036,7 +1198,7 @@ class VaultViewModel(
                         )
                     }
                     VaultViewerFormat.AUDIO, VaultViewerFormat.VIDEO -> {
-                        val bytes = repository.decryptDocumentBytes(fileId)
+                        val bytes = repository.decryptDocumentBytes(fileId, isDecoy = isDecoySession)
                         VaultViewerContent.MediaContent(
                             document = targetEntity,
                             bytes = bytes,
@@ -1099,11 +1261,12 @@ class VaultViewModel(
             ?.mimeType
             ?: "application/octet-stream"
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update {
                 it.copy(activeFileId = fileId, errorMessage = null, statusMessage = null)
             }
-            val result = repository.prepareTempDecryptedUri(fileId)
+            val result = repository.prepareTempDecryptedUri(fileId, isDecoy = isDecoySession)
             result.fold(
                 onSuccess = { uri ->
                     _uiState.update {
@@ -1149,10 +1312,11 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         val targetName = _uiState.value.files.firstOrNull { it.id == fileId }?.originalName
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
-            val result = repository.deleteVaultFile(fileId)
+            val result = repository.deleteVaultFile(fileId, isDecoy = isDecoySession)
             result.fold(
                 onSuccess = {
                     val label = targetName?.let { "\"$it\"" } ?: "Document"
@@ -1246,6 +1410,7 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isBackingUp = true, errorMessage = null, statusMessage = null)
@@ -1255,7 +1420,7 @@ class VaultViewModel(
                     val out = repository.openOutputStream(destinationUri)
                         ?: throw FileNotFoundException("Unable to open backup destination URI: $destinationUri")
                     out.use { stream ->
-                        backupManager.exportBackup(passphrase, stream)
+                        backupManager.exportBackup(passphrase, stream, isDecoy = isDecoySession)
                     }
                 }
                 _uiState.update {
@@ -1356,6 +1521,7 @@ class VaultViewModel(
             return
         }
 
+        val isDecoySession = _uiState.value.isDecoySession
         val passChars = passphrase.toCharArray()
         viewModelScope.launch {
             _uiState.update {
@@ -1366,7 +1532,7 @@ class VaultViewModel(
                     val input = repository.openInputStream(sourceUri)
                         ?: throw FileNotFoundException("Unable to read backup file URI: $sourceUri")
                     input.use { stream ->
-                        backupManager.importBackup(passChars, stream)
+                        backupManager.importBackup(passChars, stream, isDecoy = isDecoySession)
                     }
                 }
                 val summary = when {

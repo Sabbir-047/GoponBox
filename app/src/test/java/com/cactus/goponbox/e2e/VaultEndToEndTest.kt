@@ -12,6 +12,9 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Looper
 import android.provider.OpenableColumns
@@ -62,6 +65,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSensor
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -993,6 +997,150 @@ class VaultEndToEndTest {
 
             controller.pause().stop().destroy()
         } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun decoyPinIsolationAndFaceDownPanicLockSensorLifecycleEndToEnd() = runTest(testDispatcher) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val accelerometer = ShadowSensor.newInstance(Sensor.TYPE_ACCELEROMETER)
+        Shadows.shadowOf(sensorManager).addSensor(Sensor.TYPE_ACCELEROMETER, accelerometer)
+
+        fun buildAccelEvent(x: Float, y: Float, z: Float): SensorEvent {
+            val ctor = SensorEvent::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+            return ctor.newInstance(3).apply {
+                this.sensor = accelerometer
+                this.values[0] = x
+                this.values[1] = y
+                this.values[2] = z
+            }
+        }
+
+        val decoyBackupFile = File(context.cacheDir, "e2e-decoy-export.gbox")
+        decoyBackupFile.delete()
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            // 1. Locked initially -> accelerometer must NOT be registered.
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activity.isPanicSensorRegistered)
+
+            // 2. Unlock primary mode, set Primary + Decoy PIN, and create a real secret note.
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isPanicLockEnabled)
+            assertTrue(activity.isPanicSensorRegistered)
+
+            activityViewModel.setVaultPin("1234", "1234")
+            activityViewModel.setDecoyPin("9876", "9876")
+            assertTrue(activityViewModel.uiState.value.isDecoyPinConfigured)
+            activityViewModel.saveNote(
+                title = "Real Vault Note",
+                content = "Top Secret Real Content",
+                folderName = "PrimaryFolder"
+            )
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+
+            // 3. Launching SAF document picker unregisters panic sensor; result re-arms it.
+            activity.launchOpenDocumentPicker()
+            assertTrue(activity.isLaunchingDocumentPicker)
+            assertFalse(activity.isPanicSensorRegistered)
+            activity.onDocumentPickerResult(null)
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activity.isPanicSensorRegistered)
+
+            // 4. Face-down sensor transition locks vault (and initial face-down sample alone does not).
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 0f, -9.8f))
+            assertTrue("Initial face-down sample must not trigger instant lock", activityViewModel.uiState.value.isUnlocked)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 3.0f, 9.2f))
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0.2f, -0.3f, -9.5f))
+            assertFalse("Upright -> face-down transition must panic-lock vault", activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activity.isPanicSensorRegistered)
+
+            // 5. Unlock with Decoy PIN -> enters isolated decoy mode, real items absent, sensor active.
+            activityViewModel.unlockWithPin("9876")
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertTrue(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(activity.isPanicSensorRegistered)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            assertTrue(activityViewModel.uiState.value.availableFolders.isEmpty())
+
+            // Create decoy note & export decoy backup -> must NOT leak real vault items.
+            activityViewModel.saveNote(title = "Decoy Note", content = "Harmless text", folderName = "Public")
+            assertEquals(listOf("Decoy Note"), activityViewModel.uiState.value.files.map { it.originalName })
+
+            activityViewModel.requestBackupExport("decoy-pass-1", "decoy-pass-1")
+            activityViewModel.consumePendingBackupExportRequest()
+            activity.onBackupExportPickerResult(Activity.RESULT_OK, Uri.fromFile(decoyBackupFile))
+            assertTrue(decoyBackupFile.exists())
+
+            // Verify exported .gbox backup contains ONLY Decoy Note when imported into a fresh vault check.
+            val blobsBeforeCheck = vaultBlobsDir.list()?.toSet().orEmpty()
+            val checkDb = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+                .allowMainThreadQueries()
+                .setQueryExecutor(directExecutor)
+                .setTransactionExecutor(directExecutor)
+                .build()
+            try {
+                val freshRepo = VaultRepository(
+                    context = context,
+                    vaultDao = checkDb.vaultDao(),
+                    cryptoEngine = cryptoEngine,
+                    ioDispatcher = testDispatcher
+                )
+                val backupMgr = VaultBackupManager(freshRepo, ioDispatcher = testDispatcher)
+                val imported = backupMgr.importBackup(
+                    "decoy-pass-1".toCharArray(),
+                    decoyBackupFile.inputStream()
+                )
+                assertEquals(1, imported.importedCount)
+                assertEquals(
+                    listOf("Decoy Note"),
+                    freshRepo.getVaultFilesSnapshot(isDecoy = false).map { it.originalName }
+                )
+            } finally {
+                checkDb.close()
+                vaultBlobsDir.listFiles()
+                    ?.filter { it.name !in blobsBeforeCheck }
+                    ?.forEach { it.delete() }
+            }
+
+            // 6. Disabling panic lock unregisters accelerometer immediately and persists across restart.
+            activityViewModel.setPanicLockEnabled(false)
+            assertFalse(activityViewModel.uiState.value.isPanicLockEnabled)
+            assertFalse(activity.isPanicSensorRegistered)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 3.0f, 9.2f))
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 0f, -9.8f))
+            assertTrue("Vault must remain unlocked when panic lock is disabled", activityViewModel.uiState.value.isUnlocked)
+
+            controller.pause().stop().destroy()
+
+            val controller2 = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            assertFalse(controller2.get().viewModel.uiState.value.isPanicLockEnabled)
+            controller2.get().viewModel.onAuthenticationSucceeded()
+            assertFalse(controller2.get().isPanicSensorRegistered)
+            assertEquals(listOf("Real Vault Note"), controller2.get().viewModel.uiState.value.files.map { it.originalName })
+            controller2.get().viewModel.setPanicLockEnabled(true)
+            controller2.pause().stop().destroy()
+        } finally {
+            decoyBackupFile.delete()
             MainActivity.viewModelFactoryOverride = null
         }
     }

@@ -16,6 +16,9 @@ interface VaultDao {
     @Query("SELECT * FROM vault_files ORDER BY createdAt DESC")
     fun getAllFiles(): Flow<List<VaultFileEntity>>
 
+    @Query("SELECT * FROM vault_files WHERE isDecoy = :isDecoy ORDER BY createdAt DESC")
+    fun observeFilesByMode(isDecoy: Boolean): Flow<List<VaultFileEntity>>
+
     @Query("SELECT * FROM vault_files WHERE id = :id LIMIT 1")
     suspend fun getFileById(id: String): VaultFileEntity?
 
@@ -34,6 +37,9 @@ interface VaultDao {
     @Query("UPDATE vault_files SET folderName = :folderName WHERE id = :id")
     suspend fun updateFolderName(id: String, folderName: String?): Int
 
+    @Query("UPDATE vault_files SET folderName = :folderName WHERE id = :id AND isDecoy = :isDecoy")
+    suspend fun updateFolderNameByMode(id: String, folderName: String?, isDecoy: Boolean): Int
+
     @Query("UPDATE vault_files SET originalName = :originalName, fileSizeBytes = :fileSizeBytes, folderName = :folderName WHERE id = :id")
     suspend fun updateNoteMetadata(
         id: String,
@@ -47,13 +53,13 @@ interface VaultDao {
 
     @Query(
         """
-        SELECT name FROM vault_folders
+        SELECT name FROM vault_folders WHERE :isDecoy = 0
         UNION
         SELECT DISTINCT folderName AS name FROM vault_files
-        WHERE folderName IS NOT NULL AND TRIM(folderName) != ''
+        WHERE isDecoy = :isDecoy AND folderName IS NOT NULL AND TRIM(folderName) != ''
         ORDER BY name COLLATE NOCASE ASC
         """
     )
-    fun observeFolderNames(): Flow<List<String>>
+    fun observeFolderNames(isDecoy: Boolean = false): Flow<List<String>>
 }
 

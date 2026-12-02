@@ -13,22 +13,34 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
 /**
+ * Unlock mode returned inside [PinVerificationResult.Unlocked] when a valid PIN is verified.
+ */
+enum class PinUnlockMode {
+    VALID_PRIMARY,
+    VALID_DECOY
+}
+
+/**
  * Outcome of verifying a custom vault PIN via [PinSecurityManager.verifyPin].
  */
 sealed class PinVerificationResult {
-    data object Success : PinVerificationResult()
+    data class Unlocked(val mode: PinUnlockMode) : PinVerificationResult()
     data object NotConfigured : PinVerificationResult()
     data class InvalidFormat(val reason: String) : PinVerificationResult()
     data class Incorrect(val failedAttempts: Int, val remainingAttempts: Int) : PinVerificationResult()
     data class CooldownActive(val remainingMillis: Long, val failedAttempts: Int) : PinVerificationResult()
+
+    companion object {
+        val Success: PinVerificationResult = Unlocked(PinUnlockMode.VALID_PRIMARY)
+    }
 }
 
 /**
- * Manages the optional 4–6 digit custom vault PIN without storing plaintext credentials or using
- * deprecated `EncryptedSharedPreferences`.
+ * Manages the optional 4–6 digit primary and decoy vault PINs without storing plaintext credentials
+ * or using deprecated `EncryptedSharedPreferences`.
  *
- * PIN digests are derived with `PBKDF2WithHmacSHA256` using a unique 16-byte random salt and at
- * least 100,000 iterations, and the serialized record (salt, digest, failed-attempt count, and
+ * PIN digests are derived with `PBKDF2WithHmacSHA256` using unique 16-byte random salts and at
+ * least 100,000 iterations, and the serialized record (salts, digests, failed-attempt count, and
  * cooldown deadline) is authenticated & encrypted inside `filesDir/vault_pin.dat` via [KeystoreManager]
  * AES-256-GCM.
  */
@@ -54,11 +66,18 @@ class PinSecurityManager(
         val iterations: Int,
         val salt: ByteArray,
         val hash: ByteArray,
+        val decoySalt: ByteArray? = null,
+        val decoyHash: ByteArray? = null,
         val failedAttempts: Int,
         val cooldownUntilMs: Long
     ) {
+        fun hasValidDecoy(): Boolean {
+            return decoySalt?.size == SALT_LENGTH_BYTES && decoyHash?.size == HASH_LENGTH_BYTES
+        }
+
         fun wipeSensitive() {
             hash.fill(0)
+            decoyHash?.fill(0)
         }
     }
 
@@ -76,11 +95,21 @@ class PinSecurityManager(
     }
 
     /**
-     * Returns `true` when an encrypted vault PIN record exists and decrypts cleanly.
+     * Returns `true` when an encrypted primary vault PIN record exists and decrypts cleanly.
      */
     fun isPinConfigured(): Boolean = synchronized(stateLock) {
         val record = readRecordOrNull() ?: return@synchronized false
         val configured = record.salt.size == SALT_LENGTH_BYTES && record.hash.size == HASH_LENGTH_BYTES
+        record.wipeSensitive()
+        configured
+    }
+
+    /**
+     * Returns `true` when a decoy vault PIN digest is configured alongside the primary PIN.
+     */
+    fun isDecoyPinConfigured(): Boolean = synchronized(stateLock) {
+        val record = readRecordOrNull() ?: return@synchronized false
+        val configured = record.hasValidDecoy()
         record.wipeSensitive()
         configured
     }
@@ -113,27 +142,101 @@ class PinSecurityManager(
         val formatError = validatePinFormat(pin)
         require(formatError == null) { formatError ?: "Invalid vault PIN format." }
 
-        val salt = ByteArray(SALT_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
-        val hash = derivePinHash(pin, salt, pbkdf2Iterations)
-        val record = StoredPinRecord(
-            iterations = pbkdf2Iterations,
-            salt = salt,
-            hash = hash,
-            failedAttempts = 0,
-            cooldownUntilMs = 0L
-        )
-        try {
-            synchronized(stateLock) {
-                writeRecord(record)
+        synchronized(stateLock) {
+            val existing = readRecordOrNull()
+            try {
+                if (existing != null && existing.hasValidDecoy()) {
+                    val decoyCheckHash = derivePinHash(pin, existing.decoySalt!!, existing.iterations)
+                    val matchesDecoy = try {
+                        MessageDigest.isEqual(decoyCheckHash, existing.decoyHash!!)
+                    } finally {
+                        decoyCheckHash.fill(0)
+                    }
+                    require(!matchesDecoy) { "Primary PIN must differ from the configured Decoy PIN." }
+                }
+
+                val salt = ByteArray(SALT_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+                val hash = derivePinHash(pin, salt, pbkdf2Iterations)
+                val record = StoredPinRecord(
+                    iterations = pbkdf2Iterations,
+                    salt = salt,
+                    hash = hash,
+                    decoySalt = existing?.decoySalt?.copyOf(),
+                    decoyHash = existing?.decoyHash?.copyOf(),
+                    failedAttempts = 0,
+                    cooldownUntilMs = 0L
+                )
+                try {
+                    writeRecord(record)
+                } finally {
+                    record.wipeSensitive()
+                }
+            } finally {
+                existing?.wipeSensitive()
             }
-        } finally {
-            record.wipeSensitive()
         }
     }
 
     /**
-     * Verifies [candidatePin] in constant time and enforces a short cooldown after
-     * [MAX_FAILED_ATTEMPTS] consecutive failed attempts.
+     * Configures or updates the 4–6 digit Decoy PIN with its own random 16-byte salt and PBKDF2
+     * digest. Requires an active primary PIN and rejects a decoy PIN matching the primary PIN.
+     */
+    fun setDecoyPin(decoyPin: String) {
+        val formatError = validatePinFormat(decoyPin)
+        require(formatError == null) { formatError ?: "Invalid decoy PIN format." }
+
+        synchronized(stateLock) {
+            val existing = readRecordOrNull()
+                ?: throw IllegalStateException("Configure a primary Vault PIN before setting a Decoy PIN.")
+            var decoyHash: ByteArray? = null
+            try {
+                val primaryMatchHash = derivePinHash(decoyPin, existing.salt, existing.iterations)
+                val matchesPrimary = try {
+                    MessageDigest.isEqual(primaryMatchHash, existing.hash)
+                } finally {
+                    primaryMatchHash.fill(0)
+                }
+                require(!matchesPrimary) { "Decoy PIN must be different from your primary Vault PIN." }
+
+                val decoySalt = ByteArray(SALT_LENGTH_BYTES).also { secureRandom.nextBytes(it) }
+                decoyHash = derivePinHash(decoyPin, decoySalt, existing.iterations)
+                writeRecord(
+                    existing.copy(
+                        decoySalt = decoySalt,
+                        decoyHash = decoyHash
+                    )
+                )
+            } finally {
+                decoyHash?.fill(0)
+                existing.wipeSensitive()
+            }
+        }
+    }
+
+    /**
+     * Removes the configured Decoy PIN while keeping the primary Vault PIN intact.
+     */
+    fun clearDecoyPin() {
+        synchronized(stateLock) {
+            val existing = readRecordOrNull() ?: return@synchronized
+            try {
+                if (existing.hasValidDecoy() || existing.decoySalt != null || existing.decoyHash != null) {
+                    writeRecord(
+                        existing.copy(
+                            decoySalt = null,
+                            decoyHash = null
+                        )
+                    )
+                }
+            } finally {
+                existing.wipeSensitive()
+            }
+        }
+    }
+
+    /**
+     * Verifies [candidatePin] in constant time against primary and optional decoy PIN digests and
+     * enforces cooldown after [MAX_FAILED_ATTEMPTS] consecutive failed attempts.
      */
     fun verifyPin(candidatePin: String): PinVerificationResult {
         val formatError = validatePinFormat(candidatePin)
@@ -153,13 +256,34 @@ class PinSecurityManager(
                 }
 
                 val candidateHash = derivePinHash(candidatePin, record.salt, record.iterations)
-                val matches = try {
+                val matchesPrimary = try {
                     MessageDigest.isEqual(candidateHash, record.hash)
                 } finally {
                     candidateHash.fill(0)
                 }
 
-                if (matches) {
+                val matchesDecoy = if (record.hasValidDecoy()) {
+                    val decoyCandidateHash = derivePinHash(
+                        candidatePin,
+                        record.decoySalt!!,
+                        record.iterations
+                    )
+                    try {
+                        MessageDigest.isEqual(decoyCandidateHash, record.decoyHash!!)
+                    } finally {
+                        decoyCandidateHash.fill(0)
+                    }
+                } else {
+                    false
+                }
+
+                val matchedMode = when {
+                    matchesPrimary -> PinUnlockMode.VALID_PRIMARY
+                    matchesDecoy -> PinUnlockMode.VALID_DECOY
+                    else -> null
+                }
+
+                if (matchedMode != null) {
                     if (record.failedAttempts != 0 || record.cooldownUntilMs != 0L) {
                         writeRecord(
                             record.copy(
@@ -168,7 +292,7 @@ class PinSecurityManager(
                             )
                         )
                     }
-                    PinVerificationResult.Success
+                    PinVerificationResult.Unlocked(matchedMode)
                 } else {
                     val updatedFailures = record.failedAttempts + 1
                     val cooldownUntil = if (updatedFailures >= MAX_FAILED_ATTEMPTS) {
@@ -261,6 +385,14 @@ class PinSecurityManager(
             out.write(record.hash)
             out.writeInt(record.failedAttempts)
             out.writeLong(record.cooldownUntilMs)
+            val hasDecoy = record.hasValidDecoy()
+            out.writeBoolean(hasDecoy)
+            if (hasDecoy) {
+                out.writeInt(record.decoySalt!!.size)
+                out.write(record.decoySalt)
+                out.writeInt(record.decoyHash!!.size)
+                out.write(record.decoyHash)
+            }
             out.flush()
         }
         val plaintext = plaintextBuffer.toByteArray()
@@ -321,7 +453,9 @@ class PinSecurityManager(
             try {
                 val payloadIn = DataInputStream(ByteArrayInputStream(plaintext))
                 val recordVersion = payloadIn.readUnsignedByte()
-                if (recordVersion != RECORD_VERSION) return null
+                if (recordVersion != RECORD_VERSION_V1 && recordVersion != RECORD_VERSION) {
+                    return null
+                }
 
                 val iterations = payloadIn.readInt()
                 val saltLen = payloadIn.readInt()
@@ -337,10 +471,27 @@ class PinSecurityManager(
                 val failedAttempts = payloadIn.readInt().coerceAtLeast(0)
                 val cooldownUntilMs = payloadIn.readLong().coerceAtLeast(0L)
 
+                var decoySalt: ByteArray? = null
+                var decoyHash: ByteArray? = null
+                if (recordVersion >= RECORD_VERSION) {
+                    val hasDecoy = payloadIn.readBoolean()
+                    if (hasDecoy) {
+                        val dSaltLen = payloadIn.readInt()
+                        if (dSaltLen != SALT_LENGTH_BYTES) return null
+                        decoySalt = ByteArray(dSaltLen).also { payloadIn.readFully(it) }
+
+                        val dHashLen = payloadIn.readInt()
+                        if (dHashLen != HASH_LENGTH_BYTES) return null
+                        decoyHash = ByteArray(dHashLen).also { payloadIn.readFully(it) }
+                    }
+                }
+
                 StoredPinRecord(
                     iterations = iterations,
                     salt = salt,
                     hash = hash,
+                    decoySalt = decoySalt,
+                    decoyHash = decoyHash,
                     failedAttempts = failedAttempts,
                     cooldownUntilMs = cooldownUntilMs
                 )
@@ -368,7 +519,8 @@ class PinSecurityManager(
 
         private const val ENVELOPE_MAGIC = 0x4750494E // "GPIN"
         private const val ENVELOPE_VERSION = 1
-        private const val RECORD_VERSION = 1
+        private const val RECORD_VERSION_V1 = 1
+        private const val RECORD_VERSION = 2
         private const val MIN_ENVELOPE_BYTES = 4 + 1 + 1 + 12 + 16
 
         private val secureRandom = SecureRandom()

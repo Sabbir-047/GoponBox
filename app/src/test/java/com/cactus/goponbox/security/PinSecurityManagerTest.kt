@@ -161,4 +161,81 @@ class PinSecurityManagerTest {
             createManager(iterations = 99_999)
         }
     }
+
+    @Test
+    fun decoyPinRequiresPrimaryRejectsSamePinAndDistinguishesUnlockModes() {
+        val manager = createManager()
+
+        // Decoy PIN requires primary PIN to be configured first.
+        assertThrows(IllegalStateException::class.java) {
+            manager.setDecoyPin("8899")
+        }
+
+        manager.setPin("1357")
+        assertTrue(manager.isPinConfigured())
+        assertFalse(manager.isDecoyPinConfigured())
+
+        // Rejects decoy PIN matching the primary PIN cleanly.
+        assertThrows(IllegalArgumentException::class.java) {
+            manager.setDecoyPin("1357")
+        }
+        assertFalse(manager.isDecoyPinConfigured())
+
+        // Configures distinct decoy PIN stored encrypted without plaintext digits.
+        manager.setDecoyPin("889900")
+        assertTrue(manager.isDecoyPinConfigured())
+        val rawText = pinStateFile.readBytes().toString(Charsets.ISO_8859_1)
+        assertFalse(rawText.contains("1357"))
+        assertFalse(rawText.contains("889900"))
+
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_PRIMARY),
+            manager.verifyPin("1357")
+        )
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_DECOY),
+            manager.verifyPin("889900")
+        )
+
+        // Updating primary PIN to match decoy PIN fails; updating primary PIN preserves decoy.
+        assertThrows(IllegalArgumentException::class.java) {
+            manager.setPin("889900")
+        }
+        manager.setPin("2468")
+        assertTrue(manager.isDecoyPinConfigured())
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_PRIMARY),
+            manager.verifyPin("2468")
+        )
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_DECOY),
+            manager.verifyPin("889900")
+        )
+
+        // Failed attempts cooldown blocks BOTH primary and decoy PINs.
+        repeat(5) { manager.verifyPin("0000") }
+        assertTrue(manager.verifyPin("2468") is PinVerificationResult.CooldownActive)
+        assertTrue(manager.verifyPin("889900") is PinVerificationResult.CooldownActive)
+
+        fakeNowMs += PinSecurityManager.COOLDOWN_DURATION_MS
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_DECOY),
+            manager.verifyPin("889900")
+        )
+        assertEquals(0, manager.getFailedAttempts())
+
+        // clearDecoyPin removes only the decoy digest while keeping primary PIN functional.
+        manager.clearDecoyPin()
+        assertFalse(manager.isDecoyPinConfigured())
+        assertTrue(manager.isPinConfigured())
+        assertEquals(
+            PinVerificationResult.Unlocked(PinUnlockMode.VALID_PRIMARY),
+            manager.verifyPin("2468")
+        )
+        assertTrue(manager.verifyPin("889900") is PinVerificationResult.Incorrect)
+
+        manager.clearPin()
+        assertFalse(manager.isPinConfigured())
+        assertFalse(manager.isDecoyPinConfigured())
+    }
 }

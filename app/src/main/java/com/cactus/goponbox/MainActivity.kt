@@ -2,7 +2,12 @@ package com.cactus.goponbox
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -19,13 +24,17 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
+import com.cactus.goponbox.security.FaceDownPanicEvaluator
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.GoponBoxTheme
 import com.cactus.goponbox.ui.VaultRootScreen
+import com.cactus.goponbox.ui.VaultUiState
 import com.cactus.goponbox.ui.VaultViewModel
+import kotlinx.coroutines.launch
 
 /**
  * Primary entry activity for গোপনবক্স (GoponBox).
@@ -45,6 +54,29 @@ class MainActivity : FragmentActivity() {
 
     internal var isLaunchingSystemDialog: Boolean = false
         private set
+
+    internal var isPanicSensorRegistered: Boolean = false
+        private set
+
+    private var isActivityActive: Boolean = false
+    private var sensorManager: SensorManager? = null
+    private var accelerometer: Sensor? = null
+    internal val panicEvaluator = FaceDownPanicEvaluator()
+
+    internal val panicSensorListener: SensorEventListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            if (event == null || event.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+            if (event.values.size < 3) return
+            val state = viewModel.uiState.value
+            if (!state.isUnlocked || !state.isPanicLockEnabled || isLaunchingDocumentPicker) return
+            if (panicEvaluator.onSample(event.values[0], event.values[1], event.values[2])) {
+                unregisterPanicSensor()
+                viewModel.lockVault()
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     private var pendingRestoreDocumentId: String? = null
     private var pendingMediaDeleteFileName: String? = null
@@ -109,6 +141,15 @@ class MainActivity : FragmentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
         enableEdgeToEdge()
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        lifecycleScope.launch {
+            viewModel.uiState.collect { state ->
+                syncPanicSensorRegistration(state)
+            }
+        }
 
         setContent {
             GoponBoxTheme {
@@ -180,6 +221,9 @@ class MainActivity : FragmentActivity() {
                     onPinSubmit = viewModel::submitEnteredPin,
                     onSetVaultPin = viewModel::setVaultPin,
                     onRemoveVaultPin = viewModel::removeVaultPin,
+                    onSetDecoyPin = viewModel::setDecoyPin,
+                    onRemoveDecoyPin = viewModel::removeDecoyPin,
+                    onSetPanicLockEnabled = viewModel::setPanicLockEnabled,
                     onConsumePinSettingsRequest = viewModel::consumeOpenPinSettingsRequest,
                     onRequestBackupExport = viewModel::requestBackupExport,
                     onRequestBackupImportPicker = viewModel::requestBackupImportPicker,
@@ -217,9 +261,11 @@ class MainActivity : FragmentActivity() {
     internal fun launchDocumentPickerSafely(launchAction: () -> Unit) {
         try {
             isLaunchingDocumentPicker = true
+            syncPanicSensorRegistration()
             launchAction()
         } catch (t: Throwable) {
             isLaunchingDocumentPicker = false
+            syncPanicSensorRegistration()
             viewModel.reportError(
                 t.message ?: "Unable to launch system document picker."
             )
@@ -228,6 +274,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun onDocumentPickerResult(selectedUri: Uri?) {
         isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
         if (selectedUri != null) {
             viewModel.importDocument(selectedUri)
         }
@@ -242,10 +289,12 @@ class MainActivity : FragmentActivity() {
         }
         try {
             isLaunchingDocumentPicker = true
+            syncPanicSensorRegistration()
             createDocumentLauncher.launch(createIntent)
         } catch (t: Throwable) {
             isLaunchingDocumentPicker = false
             pendingRestoreDocumentId = null
+            syncPanicSensorRegistration()
             viewModel.reportError(
                 t.message ?: "Unable to launch destination picker for restore."
             )
@@ -254,6 +303,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun onRestorePickerResult(resultCode: Int, destinationUri: Uri?) {
         isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
         val documentId = pendingRestoreDocumentId
         pendingRestoreDocumentId = null
         if (resultCode == Activity.RESULT_OK && destinationUri != null && documentId != null) {
@@ -269,9 +319,11 @@ class MainActivity : FragmentActivity() {
         }
         try {
             isLaunchingDocumentPicker = true
+            syncPanicSensorRegistration()
             backupExportLauncher.launch(createIntent)
         } catch (t: Throwable) {
             isLaunchingDocumentPicker = false
+            syncPanicSensorRegistration()
             viewModel.cancelBackupExport()
             viewModel.reportError(
                 t.message ?: "Unable to launch destination picker for encrypted backup."
@@ -281,6 +333,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun onBackupExportPickerResult(resultCode: Int, destinationUri: Uri?) {
         isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
         if (resultCode == Activity.RESULT_OK && destinationUri != null) {
             viewModel.completeBackupExport(destinationUri)
         } else {
@@ -296,6 +349,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun onBackupImportPickerResult(selectedUri: Uri?) {
         isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
         viewModel.onBackupImportUriSelected(selectedUri)
     }
 
@@ -353,12 +407,21 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         // ActivityResult callbacks execute before onResume(); clear transient guards defensively.
+        isActivityActive = true
         isLaunchingDocumentPicker = false
         isLaunchingExternalViewer = false
         isLaunchingSystemDialog = false
+        syncPanicSensorRegistration()
+    }
+
+    override fun onPause() {
+        isActivityActive = false
+        unregisterPanicSensor()
+        super.onPause()
     }
 
     override fun onStop() {
+        unregisterPanicSensor()
         super.onStop()
         if (!isChangingConfigurations) {
             when {
@@ -370,6 +433,39 @@ class MainActivity : FragmentActivity() {
                 else -> viewModel.lockVault()
             }
         }
+    }
+
+    internal fun syncPanicSensorRegistration(uiState: VaultUiState = viewModel.uiState.value) {
+        val shouldListen = isActivityActive &&
+            uiState.isUnlocked &&
+            uiState.isPanicLockEnabled &&
+            !isLaunchingDocumentPicker
+        if (shouldListen) {
+            registerPanicSensorIfNeeded()
+        } else {
+            unregisterPanicSensor()
+        }
+    }
+
+    private fun registerPanicSensorIfNeeded() {
+        if (isPanicSensorRegistered) return
+        val manager = sensorManager
+            ?: (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.also { sensorManager = it }
+            ?: return
+        val sensor = accelerometer
+            ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.also { accelerometer = it }
+            ?: return
+        panicEvaluator.reset()
+        if (manager.registerListener(panicSensorListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)) {
+            isPanicSensorRegistered = true
+        }
+    }
+
+    private fun unregisterPanicSensor() {
+        if (!isPanicSensorRegistered) return
+        sensorManager?.unregisterListener(panicSensorListener)
+        isPanicSensorRegistered = false
+        panicEvaluator.reset()
     }
 
     internal companion object {

@@ -22,6 +22,9 @@ data class NoteEditorState(
 data class VaultUiState(
     val isUnlocked: Boolean = false,
     val isPinConfigured: Boolean = false,
+    val isDecoyPinConfigured: Boolean = false,
+    val isDecoySession: Boolean = false,
+    val isPanicLockEnabled: Boolean = true,
     val isPinEntryMode: Boolean = false,
     val enteredPin: String = "",
     val pinFailedAttempts: Int = 0,
@@ -30,6 +33,7 @@ data class VaultUiState(
     val openPinSettingsRequested: Boolean = false,
     val files: List<VaultFileEntity> = emptyList(),
     val folders: List<String> = emptyList(),
+    val decoySessionFolders: List<String> = emptyList(),
     val searchQuery: String = "",
     val selectedFolder: String? = null,
     val noteEditorState: NoteEditorState? = null,
@@ -54,7 +58,11 @@ data class VaultUiState(
      * Sorted distinct folder labels across persisted empty folders and vault items.
      */
     val availableFolders: List<String>
-        get() = (folders + files.mapNotNull { it.folderName?.trim()?.takeIf(String::isNotEmpty) })
+        get() = (
+            (if (isDecoySession) decoySessionFolders else emptyList()) +
+                folders +
+                files.mapNotNull { it.folderName?.trim()?.takeIf(String::isNotEmpty) }
+            )
             .distinct()
             .sortedBy { it.lowercase(Locale.US) }
 

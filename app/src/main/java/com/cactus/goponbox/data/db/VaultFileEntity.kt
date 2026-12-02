@@ -20,5 +20,6 @@ data class VaultFileEntity(
     val createdAt: Long,
     val sourceUri: String? = null,
     val folderName: String? = null,
-    val isNote: Boolean = false
+    val isNote: Boolean = false,
+    val isDecoy: Boolean = false
 )

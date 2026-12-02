@@ -381,4 +381,72 @@ class VaultBackupManagerTest {
             write(ciphertext)
         }.toByteArray()
     }
+
+    @Test
+    fun backupExportAndImportStrictlyIsolateDecoyVaultFromPrimaryVault() = runTest(testDispatcher) {
+        val realNote = sourceRepo.createEncryptedNote(
+            title = "Real_Vault_Secret",
+            content = "real-secret-content",
+            folderName = "RealFolder",
+            isDecoy = false
+        ).getOrThrow()
+        val decoyNote = sourceRepo.createEncryptedNote(
+            title = "Decoy_Grocery_List",
+            content = "Milk, Eggs, Bread",
+            folderName = "Errands",
+            isDecoy = true
+        ).getOrThrow()
+
+        // Exporting in decoy mode must contain ONLY decoy items and never leak real vault files.
+        val decoyBackupOut = ByteArrayOutputStream()
+        val decoyExport = sourceBackupManager.exportBackup(
+            passphrase = "DecoyBackupPass2026".toCharArray(),
+            outputStream = decoyBackupOut,
+            isDecoy = true
+        )
+        assertEquals(1, decoyExport.exportedCount)
+
+        // Exporting in normal mode must contain ONLY primary vault items and never decoy items.
+        val primaryBackupOut = ByteArrayOutputStream()
+        val primaryExport = sourceBackupManager.exportBackup(
+            passphrase = "PrimaryBackupPass2026".toCharArray(),
+            outputStream = primaryBackupOut,
+            isDecoy = false
+        )
+        assertEquals(1, primaryExport.exportedCount)
+
+        val freshDb = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val freshKey = generateTestKey()
+            val freshRepo = VaultRepository(
+                context = context,
+                vaultDao = freshDb.vaultDao(),
+                cryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { freshKey })),
+                ioDispatcher = testDispatcher
+            )
+            val freshBackupManager = VaultBackupManager(freshRepo, ioDispatcher = testDispatcher)
+
+            val importDecoyResult = freshBackupManager.importBackup(
+                passphrase = "DecoyBackupPass2026".toCharArray(),
+                inputStream = ByteArrayInputStream(decoyBackupOut.toByteArray()),
+                isDecoy = true
+            )
+            assertEquals(1, importDecoyResult.importedCount)
+            assertEquals(listOf(decoyNote.originalName), freshRepo.getVaultFilesSnapshot(isDecoy = true).map { it.originalName })
+            assertTrue(freshRepo.getVaultFilesSnapshot(isDecoy = false).isEmpty())
+
+            val importPrimaryResult = freshBackupManager.importBackup(
+                passphrase = "PrimaryBackupPass2026".toCharArray(),
+                inputStream = ByteArrayInputStream(primaryBackupOut.toByteArray()),
+                isDecoy = false
+            )
+            assertEquals(1, importPrimaryResult.importedCount)
+            assertEquals(listOf(realNote.originalName), freshRepo.getVaultFilesSnapshot(isDecoy = false).map { it.originalName })
+            assertEquals(listOf(decoyNote.originalName), freshRepo.getVaultFilesSnapshot(isDecoy = true).map { it.originalName })
+        } finally {
+            freshDb.close()
+        }
+    }
 }
