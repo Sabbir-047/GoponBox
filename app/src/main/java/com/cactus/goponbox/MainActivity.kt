@@ -187,6 +187,14 @@ class MainActivity : FragmentActivity() {
                     onCancelBackupImport = viewModel::cancelBackupImport,
                     onLockClick = { viewModel.lockVault() },
                     onSearchQueryChange = viewModel::updateSearchQuery,
+                    onSelectFolder = viewModel::selectFolderFilter,
+                    onUpdateItemFolder = viewModel::updateItemFolder,
+                    onNewNoteClick = { viewModel.openNewNoteEditor() },
+                    onEditNoteFromViewer = viewModel::openEditNoteEditor,
+                    onSaveNote = { title, content, folder ->
+                        viewModel.saveNote(title, content, folder)
+                    },
+                    onDismissNoteEditor = viewModel::closeNoteEditor,
                     onImportClick = { launchOpenDocumentPicker() },
                     onOpenDocument = viewModel::requestOpenDocument,
                     onCloseViewer = viewModel::closeDocumentViewer,

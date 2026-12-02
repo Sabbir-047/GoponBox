@@ -2,6 +2,19 @@ package com.cactus.goponbox.ui
 
 import android.net.Uri
 import com.cactus.goponbox.data.db.VaultFileEntity
+import com.cactus.goponbox.data.repository.VaultRepository
+import java.util.Locale
+
+/**
+ * Transient state backing [NoteEditorDialog] while creating or editing an encrypted private note.
+ */
+data class NoteEditorState(
+    val documentId: String? = null,
+    val title: String = "",
+    val body: String = "",
+    val folderName: String? = null,
+    val isSaving: Boolean = false
+)
 
 /**
  * Immutable UI state for the গোপনবক্স (GoponBox) vault screen.
@@ -17,6 +30,8 @@ data class VaultUiState(
     val openPinSettingsRequested: Boolean = false,
     val files: List<VaultFileEntity> = emptyList(),
     val searchQuery: String = "",
+    val selectedFolder: String? = null,
+    val noteEditorState: NoteEditorState? = null,
     val isImporting: Boolean = false,
     val isRestoring: Boolean = false,
     val activeFileId: String? = null,
@@ -35,15 +50,35 @@ data class VaultUiState(
     val pendingBackupImportUri: Uri? = null
 ) {
     /**
-     * Returns [files] filtered case-insensitively by [searchQuery] across name and MIME type.
+     * Sorted distinct folder labels present across the vault's items.
+     */
+    val availableFolders: List<String>
+        get() = files
+            .mapNotNull { it.folderName?.trim()?.takeIf(String::isNotEmpty) }
+            .distinct()
+            .sortedBy { it.lowercase(Locale.US) }
+
+    /**
+     * Returns [files] filtered by [selectedFolder] (`null` = All, [NOTES_FILTER_TOKEN] = Notes,
+     * or folder name) and case-insensitively by [searchQuery] across name, MIME type, and folder.
      */
     val filteredFiles: List<VaultFileEntity>
         get() {
+            val folderFiltered = when (val folder = selectedFolder) {
+                null -> files
+                NOTES_FILTER_TOKEN -> files.filter { it.isNote }
+                else -> files.filter { it.folderName == folder }
+            }
             val trimmed = searchQuery.trim()
-            if (trimmed.isEmpty()) return files
-            return files.filter { file ->
+            if (trimmed.isEmpty()) return folderFiltered
+            return folderFiltered.filter { file ->
                 file.originalName.contains(trimmed, ignoreCase = true) ||
-                    file.mimeType.contains(trimmed, ignoreCase = true)
+                    file.mimeType.contains(trimmed, ignoreCase = true) ||
+                    (file.folderName?.contains(trimmed, ignoreCase = true) == true)
             }
         }
+
+    companion object {
+        const val NOTES_FILTER_TOKEN = VaultRepository.NOTES_FILTER_TOKEN
+    }
 }

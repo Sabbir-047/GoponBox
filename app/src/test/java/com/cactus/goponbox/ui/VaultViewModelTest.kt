@@ -467,6 +467,80 @@ class VaultViewModelTest {
         assertNull(viewModel.uiState.value.pendingViewUri)
     }
 
+    @Test
+    fun encryptedNotesFoldersLiveSearchAndLockReset() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        // 1. Create an encrypted private note inside folder "Recovery".
+        viewModel.openNewNoteEditor()
+        assertNotNull(viewModel.uiState.value.noteEditorState)
+        assertNull(viewModel.uiState.value.noteEditorState?.documentId)
+
+        viewModel.saveNote(
+            title = "Recovery Keys",
+            content = "primary-key-01\nগোপনবক্স",
+            folderName = "Recovery"
+        )
+        assertNull(viewModel.uiState.value.noteEditorState)
+        val noteEntity = viewModel.uiState.value.files.single()
+        assertTrue(noteEntity.isNote)
+        assertEquals("Recovery", noteEntity.folderName)
+        assertEquals(listOf("Recovery"), viewModel.uiState.value.availableFolders)
+
+        // 2. Import a PDF and move it into "Finance".
+        viewModel.importDocument(registerSafDocument("TaxReceipt.pdf", "application/pdf", "%PDF-1.4\nReceipt".toByteArray()))
+        val pdfEntity = viewModel.uiState.value.files.first { it.originalName == "TaxReceipt.pdf" }
+        viewModel.updateItemFolder(pdfEntity.id, "Finance")
+        assertEquals(listOf("Finance", "Recovery"), viewModel.uiState.value.availableFolders)
+
+        // 3. Open the note in zero-leak TextContent reader, then edit and re-encrypt via openEditNoteEditor.
+        viewModel.requestOpenDocument(noteEntity.id)
+        val initialViewer = viewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+        assertTrue(initialViewer.document.isNote)
+        assertEquals("primary-key-01\nগোপনবক্স", initialViewer.text)
+
+        viewModel.openEditNoteEditor(noteEntity.id)
+        val editingState = viewModel.uiState.value.noteEditorState
+        assertNotNull(editingState)
+        assertEquals(noteEntity.id, editingState?.documentId)
+        assertEquals("Recovery Keys", editingState?.title)
+        assertEquals("primary-key-01\nগোপনবক্স", editingState?.body)
+
+        viewModel.saveNote(
+            title = "Recovery Keys Updated",
+            content = "rotated-key-02",
+            folderName = "Security"
+        )
+        assertNull(viewModel.uiState.value.noteEditorState)
+        val refreshedViewer = viewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+        assertEquals("Recovery Keys Updated", refreshedViewer.document.originalName)
+        assertEquals("Security", refreshedViewer.document.folderName)
+        assertEquals("rotated-key-02", refreshedViewer.text)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        viewModel.closeDocumentViewer()
+
+        // 4. Verify folder filters ("All", "Notes", "Finance", "Security") + live search query.
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        assertEquals(listOf("Recovery Keys Updated"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter("Finance")
+        assertEquals(listOf("TaxReceipt.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(null)
+        viewModel.updateSearchQuery("tax")
+        assertEquals(listOf("TaxReceipt.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        // 5. lockVault() must reset searchQuery, selectedFolder, and any open noteEditorState.
+        viewModel.openNewNoteEditor(defaultFolder = "Finance")
+        assertNotNull(viewModel.uiState.value.noteEditorState)
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertEquals("", viewModel.uiState.value.searchQuery)
+        assertNull(viewModel.uiState.value.selectedFolder)
+        assertNull(viewModel.uiState.value.noteEditorState)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+    }
+
     class TestDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 

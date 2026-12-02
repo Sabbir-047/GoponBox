@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
@@ -101,7 +102,8 @@ fun InAppDocumentViewer(
     content: VaultViewerContent,
     onClose: () -> Unit,
     onLockVault: () -> Unit,
-    onOpenExternally: (String) -> Unit
+    onOpenExternally: (String) -> Unit,
+    onEditNote: () -> Unit = {}
 ) {
     BackHandler(enabled = true, onBack = onClose)
 
@@ -127,8 +129,17 @@ fun InAppDocumentViewer(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val folderSegment = content.document.folderName
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { " • $it" }
+                            .orEmpty()
+                        val typeSegment = if (content.document.isNote) {
+                            "Encrypted Note"
+                        } else {
+                            content.document.mimeType
+                        }
                         Text(
-                            text = "${content.document.mimeType} • ${formatReadableSize(content.document.fileSizeBytes)}",
+                            text = "$typeSegment$folderSegment • ${formatReadableSize(content.document.fileSizeBytes)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -137,6 +148,17 @@ fun InAppDocumentViewer(
                     }
                 },
                 actions = {
+                    if (content.document.isNote) {
+                        TextButton(onClick = onEditNote) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Edit Note",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Edit")
+                        }
+                    }
                     IconButton(onClick = onLockVault) {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
@@ -452,7 +474,13 @@ private fun InMemoryTextViewer(content: VaultViewerContent.TextContent) {
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = if (content.isTruncated) "Preview capped (512 KB)" else "In-Memory UTF-8",
+                    text = if (content.isTruncated) {
+                        "Preview capped (512 KB)"
+                    } else if (content.document.isNote) {
+                        "Encrypted Note • In-Memory UTF-8"
+                    } else {
+                        "In-Memory UTF-8"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

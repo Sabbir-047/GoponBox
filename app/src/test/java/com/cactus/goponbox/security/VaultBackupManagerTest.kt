@@ -9,15 +9,25 @@ import com.cactus.goponbox.data.repository.VaultRepository
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -238,5 +248,137 @@ class VaultBackupManagerTest {
         }
         assertTrue(tamperedError is InvalidBackupPassphraseException)
         assertEquals(1, sourceRepo.getVaultFilesSnapshot().size)
+    }
+
+    @Test
+    fun backupRoundTripPreservesFolderNameAndIsNoteAndHandlesLegacyManifest() = runTest(testDispatcher) {
+        val createdNote = sourceRepo.createEncryptedNote(
+            title = "Emergency Recovery Note",
+            content = "alpha-beta-gamma-secret",
+            folderName = "Recovery"
+        ).getOrThrow()
+
+        val pdfBytes = "%PDF-1.4\nFoldered Scan".toByteArray(Charsets.UTF_8)
+        val pdfFile = File(stagingDir, "Deed_Scan.pdf").apply { writeBytes(pdfBytes) }
+        val importedDoc = sourceRepo.importFromUri(Uri.fromFile(pdfFile), "Deed_Scan.pdf").getOrThrow()
+        sourceRepo.updateItemFolder(importedDoc.id, "Property").getOrThrow()
+
+        val backupOut = ByteArrayOutputStream()
+        val exportResult = sourceBackupManager.exportBackup("FolderNotePass2026".toCharArray(), backupOut)
+        assertEquals(2, exportResult.exportedCount)
+        val gboxBytes = backupOut.toByteArray()
+
+        // Restore into a brand new vault DB + new Keystore key.
+        sourceDb.close()
+        vaultBlobsDir.deleteRecursively()
+        val freshDb = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val freshKey = generateTestKey()
+            val freshRepo = VaultRepository(
+                context = context,
+                vaultDao = freshDb.vaultDao(),
+                cryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { freshKey })),
+                ioDispatcher = testDispatcher
+            )
+            val freshBackupManager = VaultBackupManager(freshRepo, ioDispatcher = testDispatcher)
+
+            val importResult = freshBackupManager.importBackup(
+                "FolderNotePass2026".toCharArray(),
+                ByteArrayInputStream(gboxBytes)
+            )
+            assertEquals(2, importResult.importedCount)
+            assertEquals(0, importResult.skippedCount)
+
+            val restoredItems = freshRepo.getVaultFilesSnapshot()
+            val restoredNote = restoredItems.first { it.originalName == createdNote.originalName }
+            val restoredDoc = restoredItems.first { it.originalName == "Deed_Scan.pdf" }
+
+            assertTrue(restoredNote.isNote)
+            assertEquals("Recovery", restoredNote.folderName)
+            assertEquals("text/plain", restoredNote.mimeType)
+            assertEquals(
+                "alpha-beta-gamma-secret",
+                String(freshRepo.decryptDocumentBytes(restoredNote.id), Charsets.UTF_8)
+            )
+
+            assertFalse(restoredDoc.isNote)
+            assertEquals("Property", restoredDoc.folderName)
+            assertArrayEquals(pdfBytes, freshRepo.decryptDocumentBytes(restoredDoc.id))
+
+            // Verify legacy v1 manifest without folderName / isNote defaults to null and false cleanly.
+            val legacyBytes = buildSyntheticLegacyV1Backup(
+                passphrase = "LegacyPass2026".toCharArray(),
+                entryName = "items/0_legacy",
+                originalName = "LegacyFile.txt",
+                mimeType = "text/plain",
+                payload = "Legacy payload".toByteArray(Charsets.UTF_8),
+                addedAt = 1_700_123_456L
+            )
+            val legacyResult = freshBackupManager.importBackup(
+                "LegacyPass2026".toCharArray(),
+                ByteArrayInputStream(legacyBytes)
+            )
+            assertEquals(1, legacyResult.importedCount)
+            val legacyEntity = freshRepo.getVaultFilesSnapshot().first { it.originalName == "LegacyFile.txt" }
+            assertNull(legacyEntity.folderName)
+            assertFalse(legacyEntity.isNote)
+            assertArrayEquals("Legacy payload".toByteArray(Charsets.UTF_8), freshRepo.decryptDocumentBytes(legacyEntity.id))
+        } finally {
+            freshDb.close()
+        }
+    }
+
+    private fun buildSyntheticLegacyV1Backup(
+        passphrase: CharArray,
+        entryName: String,
+        originalName: String,
+        mimeType: String,
+        payload: ByteArray,
+        addedAt: Long
+    ): ByteArray {
+        val zipBuffer = ByteArrayOutputStream()
+        ZipOutputStream(zipBuffer).use { zipOut ->
+            zipOut.putNextEntry(ZipEntry(entryName))
+            zipOut.write(payload)
+            zipOut.closeEntry()
+
+            val legacyManifest = JSONObject().apply {
+                put("version", 1)
+                put("exportedAt", addedAt)
+                put(
+                    "items",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("entryName", entryName)
+                            put("originalName", originalName)
+                            put("mimeType", mimeType)
+                            put("sizeBytes", payload.size.toLong())
+                            put("addedAt", addedAt)
+                        }
+                    )
+                )
+            }.toString().toByteArray(Charsets.UTF_8)
+            zipOut.putNextEntry(ZipEntry(VaultBackupManager.MANIFEST_ENTRY_NAME))
+            zipOut.write(legacyManifest)
+            zipOut.closeEntry()
+        }
+
+        val salt = ByteArray(VaultBackupManager.SALT_LENGTH_BYTES) { 0x1A }
+        val iv = ByteArray(VaultBackupManager.IV_LENGTH_BYTES) { 0x2B }
+        val keySpec = PBEKeySpec(passphrase, salt, VaultBackupManager.PBKDF2_ITERATIONS, VaultBackupManager.AES_KEY_SIZE_BITS)
+        val keyBytes = SecretKeyFactory.getInstance(VaultBackupManager.PBKDF2_ALGORITHM).generateSecret(keySpec).encoded
+        val cipher = Cipher.getInstance(VaultBackupManager.CIPHER_TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(VaultBackupManager.GCM_TAG_LENGTH_BITS, iv))
+        }
+        val ciphertext = cipher.doFinal(zipBuffer.toByteArray())
+        return ByteArrayOutputStream().apply {
+            write(VaultBackupManager.MAGIC_BYTES)
+            write(VaultBackupManager.FORMAT_VERSION.toInt())
+            write(salt)
+            write(iv)
+            write(ciphertext)
+        }.toByteArray()
     }
 }

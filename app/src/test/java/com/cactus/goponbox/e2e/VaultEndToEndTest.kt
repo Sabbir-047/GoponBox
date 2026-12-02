@@ -31,6 +31,7 @@ import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.VaultBackupManager
+import com.cactus.goponbox.ui.VaultUiState
 import com.cactus.goponbox.ui.VaultViewModel
 import com.cactus.goponbox.ui.VaultViewerContent
 import com.cactus.goponbox.ui.VaultViewerFormat
@@ -852,6 +853,94 @@ class VaultEndToEndTest {
             controller.pause().stop().destroy()
         } finally {
             backupFile.delete()
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun encryptedNoteCreationFolderSearchFilteringAndLockResetEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activityViewModel = controller.get().viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Create an encrypted note inside "Recovery" folder.
+            activityViewModel.openNewNoteEditor()
+            assertNotNull(activityViewModel.uiState.value.noteEditorState)
+            activityViewModel.saveNote(
+                title = "Master Recovery Note",
+                content = "Line A\nLine B — secret",
+                folderName = "Recovery"
+            )
+            assertNull(activityViewModel.uiState.value.noteEditorState)
+
+            val noteEntity = activityViewModel.uiState.value.files.single()
+            assertTrue(noteEntity.isNote)
+            assertEquals("Recovery", noteEntity.folderName)
+            assertEquals("text/plain", noteEntity.mimeType)
+
+            // 2. Import a PDF and move it to folder "Finance".
+            val pdfBytes = "%PDF-1.4\nTax Return".toByteArray(Charsets.UTF_8)
+            activityViewModel.importDocument(
+                registerSafDocument("e2e-tax", "Tax_2026.pdf", "application/pdf", pdfBytes)
+            )
+            val pdfEntity = activityViewModel.uiState.value.files.first { it.originalName == "Tax_2026.pdf" }
+            activityViewModel.updateItemFolder(pdfEntity.id, "Finance")
+            assertEquals(listOf("Finance", "Recovery"), activityViewModel.uiState.value.availableFolders)
+
+            // 3. Open the note in zero-leak in-app viewer -> edit & re-encrypt -> viewer refreshes cleanly.
+            activityViewModel.requestOpenDocument(noteEntity.id)
+            val readerState = activityViewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+            assertTrue(readerState.document.isNote)
+            assertEquals("Line A\nLine B — secret", readerState.text)
+
+            activityViewModel.openEditNoteEditor(noteEntity.id)
+            assertEquals(noteEntity.id, activityViewModel.uiState.value.noteEditorState?.documentId)
+            activityViewModel.saveNote(
+                title = "Master Recovery v2",
+                content = "Rotated vault secret",
+                folderName = "Security"
+            )
+            val updatedReader = activityViewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+            assertEquals("Master Recovery v2", updatedReader.document.originalName)
+            assertEquals("Security", updatedReader.document.folderName)
+            assertEquals("Rotated vault secret", updatedReader.text)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            activityViewModel.closeDocumentViewer()
+
+            // 4. Filter by Notes, folder, and live search query together.
+            activityViewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+            assertEquals(listOf("Master Recovery v2"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            activityViewModel.selectFolderFilter("Finance")
+            assertEquals(listOf("Tax_2026.pdf"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            activityViewModel.selectFolderFilter(null)
+            activityViewModel.updateSearchQuery("Security")
+            assertEquals(listOf("Master Recovery v2"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            // 5. Locking while search & note editor are active clears transient state and keeps ciphertexts intact.
+            activityViewModel.openNewNoteEditor()
+            assertNotNull(activityViewModel.uiState.value.noteEditorState)
+            activityViewModel.lockVault()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertEquals("", activityViewModel.uiState.value.searchQuery)
+            assertNull(activityViewModel.uiState.value.selectedFolder)
+            assertNull(activityViewModel.uiState.value.noteEditorState)
+
+            controller.pause().stop().destroy()
+        } finally {
             MainActivity.viewModelFactoryOverride = null
         }
     }

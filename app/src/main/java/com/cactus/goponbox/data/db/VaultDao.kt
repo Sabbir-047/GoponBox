@@ -27,5 +27,19 @@ interface VaultDao {
 
     @Query("DELETE FROM vault_files WHERE id = :id")
     suspend fun deleteFileById(id: String)
+
+    @Query("UPDATE vault_files SET folderName = :folderName WHERE id = :id")
+    suspend fun updateFolderName(id: String, folderName: String?): Int
+
+    @Query("UPDATE vault_files SET originalName = :originalName, fileSizeBytes = :fileSizeBytes, folderName = :folderName WHERE id = :id")
+    suspend fun updateNoteMetadata(
+        id: String,
+        originalName: String,
+        fileSizeBytes: Long,
+        folderName: String?
+    ): Int
+
+    @Query("SELECT DISTINCT folderName FROM vault_files WHERE folderName IS NOT NULL AND folderName != '' ORDER BY folderName COLLATE NOCASE ASC")
+    fun observeFolderNames(): Flow<List<String>>
 }
 

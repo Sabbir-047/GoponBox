@@ -112,46 +112,162 @@ class VaultRepository internal constructor(
         originalName: String,
         mimeType: String,
         payload: ByteArray,
-        createdAt: Long = System.currentTimeMillis()
+        createdAt: Long = System.currentTimeMillis(),
+        folderName: String? = null,
+        isNote: Boolean = false
     ): VaultFileEntity = withContext(ioDispatcher) {
         var blobFile: File? = null
         try {
-            if (!vaultBlobsDir.exists() && !vaultBlobsDir.mkdirs()) {
-                throw IllegalStateException("Failed to create private vault directory.")
-            }
-
             val id = UUID.randomUUID().toString()
             val encryptedFileName = "$id.dat"
             val targetBlob = File(vaultBlobsDir, encryptedFileName)
             blobFile = targetBlob
 
-            ByteArrayInputStream(payload).use { input ->
-                targetBlob.outputStream().use { output ->
-                    cryptoEngine.encryptStream(input, output)
-                }
-            }
+            writeEncryptedBlobFromBytes(targetBlob, payload)
 
-            val minEncryptedBytes = CryptoEngine.HEADER_SIZE_BYTES + GCM_TAG_LENGTH_BYTES
-            if (!targetBlob.exists() || targetBlob.length() < minEncryptedBytes) {
-                throw IllegalStateException("Encrypted vault blob verification failed.")
+            val resolvedName = if (isNote) {
+                sanitizeNoteTitle(originalName)
+            } else {
+                sanitizeFileName(originalName)
             }
-
-            val sanitizedName = sanitizeFileName(originalName)
-            val resolvedMime = mimeType.trim().ifBlank { DEFAULT_MIME_TYPE }
+            val resolvedMime = if (isNote) {
+                NOTE_MIME_TYPE
+            } else {
+                mimeType.trim().ifBlank { DEFAULT_MIME_TYPE }
+            }
             val entity = VaultFileEntity(
                 id = id,
-                originalName = sanitizedName,
+                originalName = resolvedName,
                 mimeType = resolvedMime,
                 encryptedFileName = encryptedFileName,
                 fileSizeBytes = payload.size.toLong(),
                 createdAt = createdAt,
-                sourceUri = null
+                sourceUri = null,
+                folderName = normalizeFolderName(folderName),
+                isNote = isNote
             )
             vaultDao.insertFile(entity)
             entity
         } catch (t: Throwable) {
             blobFile?.let { runCatching { if (it.exists()) it.delete() } }
             throw t
+        }
+    }
+
+    /**
+     * Encrypts a UTF-8 private note directly into `filesDir/vault_blobs/<id>.dat` via AES-256-GCM,
+     * persists Room metadata with `isNote = true`, and zeroes the transient plaintext byte array.
+     */
+    suspend fun createEncryptedNote(
+        title: String,
+        content: String,
+        folderName: String? = null
+    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+        val payload = content.toByteArray(Charsets.UTF_8)
+        var blobFile: File? = null
+        try {
+            val normalizedTitle = sanitizeNoteTitle(title)
+            val normalizedFolder = normalizeFolderName(folderName)
+
+            val id = UUID.randomUUID().toString()
+            val encryptedFileName = "$id.dat"
+            val targetBlob = File(vaultBlobsDir, encryptedFileName)
+            blobFile = targetBlob
+
+            writeEncryptedBlobFromBytes(targetBlob, payload)
+
+            val entity = VaultFileEntity(
+                id = id,
+                originalName = normalizedTitle,
+                mimeType = NOTE_MIME_TYPE,
+                encryptedFileName = encryptedFileName,
+                fileSizeBytes = payload.size.toLong(),
+                createdAt = System.currentTimeMillis(),
+                sourceUri = null,
+                folderName = normalizedFolder,
+                isNote = true
+            )
+            vaultDao.insertFile(entity)
+            Result.success(entity)
+        } catch (t: Throwable) {
+            blobFile?.let { runCatching { if (it.exists()) it.delete() } }
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        } finally {
+            payload.fill(0)
+        }
+    }
+
+    /**
+     * Re-encrypts an edited private note identified by [documentId], updates Room metadata, and
+     * zeroes transient plaintext bytes immediately after encryption.
+     */
+    suspend fun updateEncryptedNote(
+        documentId: String,
+        title: String,
+        content: String,
+        folderName: String? = null
+    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+        val payload = content.toByteArray(Charsets.UTF_8)
+        try {
+            val existing = vaultDao.getFileById(documentId)
+                ?: throw NoSuchElementException("Vault note not found for id: $documentId")
+            require(existing.isNote) {
+                "Only encrypted private notes can be edited."
+            }
+
+            val normalizedTitle = sanitizeNoteTitle(title)
+            val normalizedFolder = normalizeFolderName(folderName)
+            val targetBlob = File(vaultBlobsDir, existing.encryptedFileName)
+
+            replaceEncryptedBlobAtomically(targetBlob, payload)
+
+            val updatedCount = vaultDao.updateNoteMetadata(
+                id = documentId,
+                originalName = normalizedTitle,
+                fileSizeBytes = payload.size.toLong(),
+                folderName = normalizedFolder
+            )
+            if (updatedCount <= 0) {
+                throw NoSuchElementException("Vault note disappeared before metadata update: $documentId")
+            }
+
+            val itemTempDir = File(tempDecryptedDir, existing.id)
+            if (itemTempDir.exists()) {
+                itemTempDir.deleteRecursively()
+            }
+
+            val updated = existing.copy(
+                originalName = normalizedTitle,
+                fileSizeBytes = payload.size.toLong(),
+                folderName = normalizedFolder
+            )
+            Result.success(updated)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        } finally {
+            payload.fill(0)
+        }
+    }
+
+    /**
+     * Assigns or clears ([folderName] == `null`) the vault folder label for [documentId].
+     */
+    suspend fun updateItemFolder(
+        documentId: String,
+        folderName: String?
+    ): Result<String?> = withContext(ioDispatcher) {
+        try {
+            val normalized = normalizeFolderName(folderName)
+            val updatedRows = vaultDao.updateFolderName(documentId, normalized)
+            if (updatedRows <= 0) {
+                throw NoSuchElementException("Vault entry not found for id: $documentId")
+            }
+            Result.success(normalized)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
         }
     }
 
@@ -614,6 +730,59 @@ class VaultRepository internal constructor(
         return finalName to queriedSize
     }
 
+    private fun writeEncryptedBlobFromBytes(targetBlob: File, payload: ByteArray) {
+        if (!vaultBlobsDir.exists() && !vaultBlobsDir.mkdirs()) {
+            throw IllegalStateException("Failed to create private vault directory.")
+        }
+
+        ByteArrayInputStream(payload).use { input ->
+            targetBlob.outputStream().use { output ->
+                cryptoEngine.encryptStream(input, output)
+            }
+        }
+
+        val minEncryptedBytes = CryptoEngine.HEADER_SIZE_BYTES + GCM_TAG_LENGTH_BYTES
+        if (!targetBlob.exists() || targetBlob.length() < minEncryptedBytes) {
+            throw IllegalStateException("Encrypted vault blob verification failed.")
+        }
+    }
+
+    private fun replaceEncryptedBlobAtomically(targetBlob: File, payload: ByteArray) {
+        val stagingBlob = File(vaultBlobsDir, "${targetBlob.name}.${UUID.randomUUID().toString().take(8)}.tmp")
+        try {
+            writeEncryptedBlobFromBytes(stagingBlob, payload)
+            if (targetBlob.exists() && !targetBlob.delete()) {
+                stagingBlob.copyTo(targetBlob, overwrite = true)
+            } else if (!stagingBlob.renameTo(targetBlob)) {
+                stagingBlob.copyTo(targetBlob, overwrite = true)
+            }
+        } finally {
+            if (stagingBlob.exists()) {
+                stagingBlob.delete()
+            }
+        }
+    }
+
+    internal fun sanitizeNoteTitle(rawTitle: String): String {
+        val cleaned = rawTitle
+            .replace(Regex("[\\r\\n\\u0000]"), " ")
+            .trim()
+        require(cleaned.isNotEmpty()) { "Note title must not be empty." }
+        return cleaned.take(MAX_NOTE_TITLE_LENGTH)
+    }
+
+    internal fun normalizeFolderName(rawFolder: String?): String? {
+        val cleaned = rawFolder
+            ?.replace(Regex("[\\r\\n\\u0000]"), " ")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        require(cleaned != NOTES_FILTER_TOKEN) {
+            "Folder name '$NOTES_FILTER_TOKEN' is reserved."
+        }
+        return cleaned.take(MAX_FOLDER_NAME_LENGTH)
+    }
+
     internal fun sanitizeFileName(rawName: String): String {
         val leaf = rawName.substringAfterLast('/').substringAfterLast('\\')
         val cleaned = leaf
@@ -644,6 +813,10 @@ class VaultRepository internal constructor(
         const val VAULT_BLOBS_DIR = "vault_blobs"
         const val DECRYPTED_TEMP_DIR = "decrypted_temp"
         const val VIEWER_EPHEMERAL_DIR = "viewer_ephemeral"
+        const val NOTE_MIME_TYPE = "text/plain"
+        const val NOTES_FILTER_TOKEN = "__NOTES__"
+        private const val MAX_NOTE_TITLE_LENGTH = 120
+        private const val MAX_FOLDER_NAME_LENGTH = 48
         private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024
         private const val DEFAULT_MIME_TYPE = "application/octet-stream"
         private const val GCM_TAG_LENGTH_BYTES = 16

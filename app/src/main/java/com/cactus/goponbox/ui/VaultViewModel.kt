@@ -51,7 +51,16 @@ class VaultViewModel(
     init {
         viewModelScope.launch {
             repository.observeVaultFiles().collect { files ->
-                _uiState.update { it.copy(files = files) }
+                _uiState.update { state ->
+                    val currentFolder = state.selectedFolder
+                    val keepSelectedFolder = currentFolder == null ||
+                        currentFolder == VaultUiState.NOTES_FILTER_TOKEN ||
+                        files.any { it.folderName == currentFolder }
+                    state.copy(
+                        files = files,
+                        selectedFolder = if (keepSelectedFolder) currentFolder else null
+                    )
+                }
             }
         }
         refreshPinState()
@@ -389,6 +398,9 @@ class VaultViewModel(
                 enteredPin = "",
                 isVerifyingPin = false,
                 openPinSettingsRequested = false,
+                searchQuery = "",
+                selectedFolder = null,
+                noteEditorState = null,
                 isImporting = false,
                 isRestoring = false,
                 isBackingUp = false,
@@ -482,6 +494,223 @@ class VaultViewModel(
      */
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    /**
+     * Selects a folder filter (`null` = All, [VaultUiState.NOTES_FILTER_TOKEN] = Notes, or a folder name).
+     */
+    fun selectFolderFilter(folder: String?) {
+        val normalized = folder?.trim()?.takeIf { it.isNotEmpty() }
+        _uiState.update { it.copy(selectedFolder = normalized) }
+    }
+
+    /**
+     * Assigns or clears ([folderName] == `null`) the vault folder for [documentId].
+     */
+    fun updateItemFolder(documentId: String, folderName: String?) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before organizing folders.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.updateItemFolder(documentId, folderName)
+            result.fold(
+                onSuccess = { assignedFolder ->
+                    _uiState.update { state ->
+                        val refreshedViewer = (state.activeViewerContent as? VaultViewerContent.TextContent)
+                            ?.takeIf { it.document.id == documentId }
+                            ?.let { current ->
+                                current.copy(document = current.document.copy(folderName = assignedFolder))
+                            }
+                            ?: state.activeViewerContent
+                        state.copy(
+                            activeViewerContent = refreshedViewer,
+                            statusMessage = if (assignedFolder != null) {
+                                "Moved item to \"$assignedFolder\"."
+                            } else {
+                                "Removed item from folder."
+                            }
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to update folder.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Opens [NoteEditorDialog] for composing a new AES-256-GCM encrypted private note.
+     */
+    fun openNewNoteEditor(defaultFolder: String? = _uiState.value.selectedFolder) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before creating notes.")
+            }
+            return
+        }
+        val initialFolder = defaultFolder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+        _uiState.update {
+            it.copy(
+                noteEditorState = NoteEditorState(folderName = initialFolder),
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+    }
+
+    /**
+     * Decrypts an existing private note [documentId] into memory and opens [NoteEditorDialog] for editing.
+     */
+    fun openEditNoteEditor(documentId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before editing notes.")
+            }
+            return
+        }
+        val target = _uiState.value.files.firstOrNull { it.id == documentId }
+        if (target == null || !target.isNote) {
+            _uiState.update {
+                it.copy(errorMessage = "Encrypted note not found in vault.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            try {
+                val decodedBody = withContext(ioDispatcher) {
+                    val raw = repository.decryptDocumentBytes(documentId)
+                    try {
+                        raw.toString(Charsets.UTF_8)
+                    } finally {
+                        raw.fill(0)
+                    }
+                }
+                _uiState.update { state ->
+                    if (!state.isUnlocked) {
+                        state
+                    } else {
+                        state.copy(
+                            noteEditorState = NoteEditorState(
+                                documentId = target.id,
+                                title = target.originalName,
+                                body = decodedBody,
+                                folderName = target.folderName
+                            )
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(errorMessage = t.message ?: "Failed to decrypt private note.")
+                }
+            }
+        }
+    }
+
+    /**
+     * Closes the active note editor dialog and discards unsaved draft state.
+     */
+    fun closeNoteEditor() {
+        _uiState.update { it.copy(noteEditorState = null) }
+    }
+
+    /**
+     * Encrypts and saves a new or edited private note cleanly without touching `cacheDir`.
+     */
+    fun saveNote(
+        title: String,
+        content: String,
+        folderName: String? = null,
+        documentId: String? = _uiState.value.noteEditorState?.documentId
+    ) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(
+                    noteEditorState = null,
+                    errorMessage = "Vault is locked. Authenticate before saving notes."
+                )
+            }
+            return
+        }
+        if (title.trim().isEmpty()) {
+            _uiState.update {
+                it.copy(errorMessage = "Note title must not be empty.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    noteEditorState = state.noteEditorState?.copy(isSaving = true),
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            val result = if (documentId != null) {
+                repository.updateEncryptedNote(documentId, title, content, folderName)
+            } else {
+                repository.createEncryptedNote(title, content, folderName)
+            }
+            result.fold(
+                onSuccess = { savedEntity ->
+                    val contentBytes = content.toByteArray(Charsets.UTF_8)
+                    val refreshedText = try {
+                        decodeTextPreview(contentBytes)
+                    } finally {
+                        contentBytes.fill(0)
+                    }
+                    _uiState.update { state ->
+                        val activeViewer = state.activeViewerContent
+                        val nextViewer = if (
+                            documentId != null &&
+                            activeViewer != null &&
+                            activeViewer.document.id == savedEntity.id
+                        ) {
+                            VaultViewerContent.TextContent(
+                                document = savedEntity,
+                                text = refreshedText.text,
+                                lineCount = refreshedText.lineCount,
+                                isTruncated = refreshedText.isTruncated
+                            )
+                        } else {
+                            activeViewer
+                        }
+                        state.copy(
+                            noteEditorState = null,
+                            activeViewerContent = nextViewer,
+                            statusMessage = if (documentId != null) {
+                                "Updated encrypted note \"${savedEntity.originalName}\"."
+                            } else {
+                                "Saved encrypted note \"${savedEntity.originalName}\"."
+                            }
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update { state ->
+                        state.copy(
+                            noteEditorState = state.noteEditorState?.copy(isSaving = false),
+                            errorMessage = error.message ?: "Failed to save encrypted note."
+                        )
+                    }
+                }
+            )
+        }
     }
 
     /**

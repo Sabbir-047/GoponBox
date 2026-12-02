@@ -87,14 +87,17 @@ class VaultBackupManager(
         val originalName: String,
         val mimeType: String,
         val sizeBytes: Long,
-        val addedAt: Long
+        val addedAt: Long,
+        val folderName: String? = null,
+        val isNote: Boolean = false
     )
 
     private data class DuplicateSignature(
         val originalName: String,
         val mimeType: String,
         val fileSizeBytes: Long,
-        val createdAt: Long
+        val createdAt: Long,
+        val isNote: Boolean
     )
 
     /**
@@ -128,6 +131,10 @@ class VaultBackupManager(
                             put("mimeType", entity.mimeType)
                             put("sizeBytes", decryptedBytes.size.toLong())
                             put("addedAt", entity.createdAt)
+                            if (!entity.folderName.isNullOrBlank()) {
+                                put("folderName", entity.folderName)
+                            }
+                            put("isNote", entity.isNote)
                         }
                     )
                 } finally {
@@ -314,7 +321,8 @@ class VaultBackupManager(
                     originalName = entry.originalName,
                     mimeType = entry.mimeType,
                     fileSizeBytes = payload.size.toLong(),
-                    createdAt = entry.addedAt
+                    createdAt = entry.addedAt,
+                    isNote = entry.isNote
                 )
                 if (sig in existingSignatures) {
                     skipped++
@@ -325,7 +333,9 @@ class VaultBackupManager(
                     originalName = entry.originalName,
                     mimeType = entry.mimeType,
                     payload = payload,
-                    createdAt = entry.addedAt
+                    createdAt = entry.addedAt,
+                    folderName = entry.folderName,
+                    isNote = entry.isNote
                 )
                 existingSignatures.add(saved.toDuplicateSignature())
                 imported++
@@ -358,13 +368,20 @@ class VaultBackupManager(
             if (entryName.isBlank() || originalName.isBlank()) {
                 throw CorruptedBackupException("Incomplete manifest item metadata at index $i.")
             }
+            val rawFolder = if (obj.has("folderName") && !obj.isNull("folderName")) {
+                obj.optString("folderName", "").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             parsed.add(
                 BackupManifestEntry(
                     entryName = entryName,
                     originalName = originalName,
                     mimeType = obj.optString("mimeType", "application/octet-stream"),
                     sizeBytes = obj.optLong("sizeBytes", -1L),
-                    addedAt = obj.optLong("addedAt", System.currentTimeMillis())
+                    addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
+                    folderName = rawFolder,
+                    isNote = obj.optBoolean("isNote", false)
                 )
             )
         }
@@ -391,7 +408,8 @@ class VaultBackupManager(
         originalName = originalName,
         mimeType = mimeType,
         fileSizeBytes = fileSizeBytes,
-        createdAt = createdAt
+        createdAt = createdAt,
+        isNote = isNote
     )
 
     private fun sanitizeEntrySegment(raw: String): String {

@@ -7,9 +7,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -139,6 +141,52 @@ class VaultDatabaseTest {
         val secondInstance = VaultDatabase.getInstance(context)
 
         assertSame(firstInstance, secondInstance)
+    }
+
+    @Test
+    fun updateFolderNameNoteMetadataAndObserveFolderNames() = runTest {
+        val note = VaultFileEntity(
+            id = "note-1",
+            originalName = "Recovery Pin",
+            mimeType = "text/plain",
+            encryptedFileName = "note-1.dat",
+            fileSizeBytes = 32L,
+            createdAt = 1000L,
+            folderName = "Finance",
+            isNote = true
+        )
+        val doc = VaultFileEntity(
+            id = "doc-1",
+            originalName = "Passport.pdf",
+            mimeType = "application/pdf",
+            encryptedFileName = "doc-1.dat",
+            fileSizeBytes = 2048L,
+            createdAt = 2000L,
+            folderName = null,
+            isNote = false
+        )
+
+        dao.insertFile(note)
+        dao.insertFile(doc)
+
+        assertEquals(listOf("Finance"), dao.observeFolderNames().first())
+        assertTrue(dao.getFileById("note-1")?.isNote == true)
+        assertFalse(dao.getFileById("doc-1")?.isNote ?: true)
+
+        assertEquals(1, dao.updateFolderName("doc-1", "Identity"))
+        assertEquals(listOf("Finance", "Identity"), dao.observeFolderNames().first())
+
+        assertEquals(1, dao.updateNoteMetadata("note-1", "Recovery Key Updated", 64L, "Security"))
+        val updatedNote = dao.getFileById("note-1")
+        assertEquals("Recovery Key Updated", updatedNote?.originalName)
+        assertEquals(64L, updatedNote?.fileSizeBytes)
+        assertEquals("Security", updatedNote?.folderName)
+        assertTrue(updatedNote?.isNote == true)
+
+        assertEquals(1, dao.updateFolderName("doc-1", null))
+        assertNull(dao.getFileById("doc-1")?.folderName)
+        assertEquals(listOf("Security"), dao.observeFolderNames().first())
+        assertEquals(0, dao.updateFolderName("missing-id", "Legal"))
     }
 }
 

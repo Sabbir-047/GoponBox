@@ -403,6 +403,61 @@ class VaultRepositoryTest {
         assertTrue(File(vaultBlobsDir, entity.encryptedFileName).exists())
     }
 
+    @Test
+    fun createUpdateEncryptedNoteAndAssignFoldersZeroLeak() = runTest {
+        val initialBody = "Seed phrase line 1\nগোপন নোট line 2"
+        val createResult = repository.createEncryptedNote(
+            title = "Recovery Codes",
+            content = initialBody,
+            folderName = "  Identity  "
+        )
+        assertTrue(createResult.isSuccess)
+        val created = createResult.getOrThrow()
+
+        assertTrue(created.isNote)
+        assertEquals("Recovery Codes", created.originalName)
+        assertEquals("text/plain", created.mimeType)
+        assertEquals("Identity", created.folderName)
+        assertEquals(initialBody.toByteArray(Charsets.UTF_8).size.toLong(), created.fileSizeBytes)
+
+        val blobFile = File(vaultBlobsDir, created.encryptedFileName)
+        assertTrue(blobFile.exists())
+        assertFalse(String(blobFile.readBytes(), Charsets.UTF_8).contains("Seed phrase"))
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+        assertEquals(initialBody, String(repository.decryptDocumentBytes(created.id), Charsets.UTF_8))
+
+        // Update title, folder, and body -> re-encrypts cleanly and preserves isNote = true.
+        val updatedBody = "Rotated backup code: ALPHA-9942"
+        val updateResult = repository.updateEncryptedNote(
+            documentId = created.id,
+            title = "Recovery Codes v2",
+            content = updatedBody,
+            folderName = "Security"
+        )
+        assertTrue(updateResult.isSuccess)
+        val updated = updateResult.getOrThrow()
+        assertEquals("Recovery Codes v2", updated.originalName)
+        assertEquals("Security", updated.folderName)
+        assertTrue(updated.isNote)
+        assertEquals(updatedBody, String(repository.decryptDocumentBytes(created.id), Charsets.UTF_8))
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+        // Update folder on imported document and validate reserved token rejection.
+        val doc = repository.importFromUri(
+            uri = createSourceUri("tax_form.pdf", "PDF-DATA".toByteArray()),
+            displayNameOverride = "tax_form.pdf"
+        ).getOrThrow()
+        assertFalse(doc.isNote)
+        assertEquals("Finance", repository.updateItemFolder(doc.id, " Finance ").getOrThrow())
+        assertEquals("Finance", vaultDao.getFileById(doc.id)?.folderName)
+
+        assertNull(repository.updateItemFolder(doc.id, "   ").getOrThrow())
+        assertNull(vaultDao.getFileById(doc.id)?.folderName)
+        assertTrue(repository.updateItemFolder(doc.id, VaultRepository.NOTES_FILTER_TOKEN).isFailure)
+    }
+
     class DeletableTestProvider : ContentProvider() {
         private data class Entry(
             val name: String,
