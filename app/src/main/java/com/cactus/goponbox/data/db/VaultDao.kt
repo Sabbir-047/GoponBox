@@ -28,6 +28,9 @@ interface VaultDao {
     @Query("DELETE FROM vault_files WHERE id = :id")
     suspend fun deleteFileById(id: String)
 
+    @Query("SELECT encryptedFileName FROM vault_files")
+    suspend fun getAllEncryptedFileNames(): List<String>
+
     @Query("UPDATE vault_files SET folderName = :folderName WHERE id = :id")
     suspend fun updateFolderName(id: String, folderName: String?): Int
 
@@ -39,7 +42,18 @@ interface VaultDao {
         folderName: String?
     ): Int
 
-    @Query("SELECT DISTINCT folderName FROM vault_files WHERE folderName IS NOT NULL AND folderName != '' ORDER BY folderName COLLATE NOCASE ASC")
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFolder(folder: FolderEntity)
+
+    @Query(
+        """
+        SELECT name FROM vault_folders
+        UNION
+        SELECT DISTINCT folderName AS name FROM vault_files
+        WHERE folderName IS NOT NULL AND TRIM(folderName) != ''
+        ORDER BY name COLLATE NOCASE ASC
+        """
+    )
     fun observeFolderNames(): Flow<List<String>>
 }
 

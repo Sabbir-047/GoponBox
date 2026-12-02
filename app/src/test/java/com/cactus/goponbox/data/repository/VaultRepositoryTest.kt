@@ -56,6 +56,7 @@ class VaultRepositoryTest {
     private lateinit var tempDecryptedDir: File
     private lateinit var viewerEphemeralDir: File
     private lateinit var sourceStagingDir: File
+    private lateinit var testCryptoEngine: CryptoEngine
 
     private fun generateTestKey(): SecretKey {
         val generator = KeyGenerator.getInstance("AES")
@@ -83,7 +84,7 @@ class VaultRepositoryTest {
         vaultDao = database.vaultDao()
 
         val testKey = generateTestKey()
-        val testCryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { testKey }))
+        testCryptoEngine = CryptoEngine(KeystoreManager(testKeyProvider = { testKey }))
         repository = VaultRepository(
             context = context,
             vaultDao = vaultDao,
@@ -456,6 +457,99 @@ class VaultRepositoryTest {
         assertNull(repository.updateItemFolder(doc.id, "   ").getOrThrow())
         assertNull(vaultDao.getFileById(doc.id)?.folderName)
         assertTrue(repository.updateItemFolder(doc.id, VaultRepository.NOTES_FILTER_TOKEN).isFailure)
+    }
+
+    @Test
+    fun createFolderPersistsEmptyFolderWithoutModifyingExistingFiles() = runTest {
+        val doc = repository.importFromUri(
+            uri = createSourceUri("unfiled.pdf", "%PDF-1.4\nKeep Unfiled".toByteArray()),
+            displayNameOverride = "unfiled.pdf"
+        ).getOrThrow()
+        assertNull(doc.folderName)
+
+        val folderResult = repository.createFolder("  TravelDocs  ")
+        assertTrue(folderResult.isSuccess)
+        assertEquals("TravelDocs", folderResult.getOrThrow())
+        assertEquals(listOf("TravelDocs"), repository.observeFolderNames().first())
+        assertNull("Creating an empty folder must not alter existing files", vaultDao.getFileById(doc.id)?.folderName)
+
+        assertTrue(repository.createFolder("   ").isFailure)
+        assertTrue(repository.createFolder(VaultRepository.NOTES_FILTER_TOKEN).isFailure)
+    }
+
+    @Test
+    fun recoverOrphanedBlobsReindexesAllFormatsSafelyAndSkipsTrackedAndInvalid() = runTest {
+        // Tracked item already in Room DB must never be duplicated by recovery.
+        val trackedText = "Already tracked in Room".toByteArray(Charsets.UTF_8)
+        repository.importFromUri(createSourceUri("tracked.txt", trackedText), "tracked.txt").getOrThrow()
+
+        // Write valid untracked encrypted blobs directly to vault_blobs.
+        vaultBlobsDir.mkdirs()
+        fun writeOrphanBlob(fileName: String, payload: ByteArray) {
+            File(vaultBlobsDir, fileName).outputStream().use { out ->
+                testCryptoEngine.encryptStream(ByteArrayInputStream(payload), out)
+            }
+        }
+
+        val pdfPayload = "%PDF-1.5\nRecovered PDF".toByteArray(Charsets.UTF_8)
+        val jpgPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val pngPayload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val webpPayload = byteArrayOf(
+            'R'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(), 'F'.code.toByte(),
+            0x20, 0x00, 0x00, 0x00,
+            'W'.code.toByte(), 'E'.code.toByte(), 'B'.code.toByte(), 'P'.code.toByte(), 0x56
+        )
+        val mp4Payload = byteArrayOf(
+            0x00, 0x00, 0x00, 0x18,
+            'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+            'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte()
+        )
+        val txtPayload = "Recovered UTF-8 secret note — গোপনবক্স".toByteArray(Charsets.UTF_8)
+        val binPayload = byteArrayOf(0x00, 0x01, 0xFF.toByte(), 0xFE.toByte(), 0x7F)
+
+        writeOrphanBlob("aa112233-orphan.dat", pdfPayload)
+        writeOrphanBlob("bb112233-orphan.dat", jpgPayload)
+        writeOrphanBlob("cc112233-orphan.dat", pngPayload)
+        writeOrphanBlob("dd112233-orphan.dat", webpPayload)
+        writeOrphanBlob("ee112233-orphan.dat", mp4Payload)
+        writeOrphanBlob("ff112233-orphan.dat", txtPayload)
+        writeOrphanBlob("99112233-orphan.dat", binPayload)
+
+        // Ignored files: .tmp staging file + tampered/wrong-key .dat blob.
+        File(vaultBlobsDir, "temp-in-progress.dat.tmp").writeBytes(byteArrayOf(1, 2, 3, 4))
+        File(vaultBlobsDir, "corrupted-blob.dat").writeBytes(byteArrayOf(9, 8, 7, 6, 5, 4, 3, 2, 1))
+
+        val recovered = repository.recoverOrphanedBlobs()
+        assertEquals(7, recovered)
+        assertEquals("Idempotent second run must recover 0 files", 0, repository.recoverOrphanedBlobs())
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+        val allFiles = repository.getVaultFilesSnapshot()
+        assertEquals(8, allFiles.size)
+
+        val byBlob = allFiles.associateBy { it.encryptedFileName }
+        assertEquals("Recovered_aa112233.pdf", byBlob.getValue("aa112233-orphan.dat").originalName)
+        assertEquals("application/pdf", byBlob.getValue("aa112233-orphan.dat").mimeType)
+        assertArrayEquals(pdfPayload, repository.decryptDocumentBytes(byBlob.getValue("aa112233-orphan.dat").id))
+
+        assertEquals("Recovered_bb112233.jpg", byBlob.getValue("bb112233-orphan.dat").originalName)
+        assertEquals("image/jpeg", byBlob.getValue("bb112233-orphan.dat").mimeType)
+
+        assertEquals("Recovered_cc112233.png", byBlob.getValue("cc112233-orphan.dat").originalName)
+        assertEquals("image/png", byBlob.getValue("cc112233-orphan.dat").mimeType)
+
+        assertEquals("Recovered_dd112233.webp", byBlob.getValue("dd112233-orphan.dat").originalName)
+        assertEquals("image/webp", byBlob.getValue("dd112233-orphan.dat").mimeType)
+
+        assertEquals("Recovered_ee112233.mp4", byBlob.getValue("ee112233-orphan.dat").originalName)
+        assertEquals("video/mp4", byBlob.getValue("ee112233-orphan.dat").mimeType)
+
+        assertEquals("Recovered_ff112233.txt", byBlob.getValue("ff112233-orphan.dat").originalName)
+        assertEquals("text/plain", byBlob.getValue("ff112233-orphan.dat").mimeType)
+
+        assertEquals("Recovered_99112233.bin", byBlob.getValue("99112233-orphan.dat").originalName)
+        assertEquals("application/octet-stream", byBlob.getValue("99112233-orphan.dat").mimeType)
+        assertNull(byBlob["corrupted-blob.dat"])
     }
 
     class DeletableTestProvider : ContentProvider() {

@@ -60,6 +60,7 @@ class VaultViewModelTest {
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
     private lateinit var viewerEphemeralDir: File
+    private lateinit var cryptoEngine: CryptoEngine
     private var fakeNowMs: Long = 2_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -90,7 +91,7 @@ class VaultViewModelTest {
 
         val testKey = generateTestKey()
         val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
-        val cryptoEngine = CryptoEngine(keystoreManager)
+        cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -539,6 +540,41 @@ class VaultViewModelTest {
         assertNull(viewModel.uiState.value.selectedFolder)
         assertNull(viewModel.uiState.value.noteEditorState)
         assertNull(viewModel.uiState.value.activeViewerContent)
+    }
+
+    @Test
+    fun createEmptyFolderDoesNotTouchExistingFilesAndUnlockRecoversOrphanedBlobs() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.importDocument(registerSafDocument("First.pdf", "application/pdf", "%PDF-1.4\nOne".toByteArray()))
+        viewModel.importDocument(registerSafDocument("Second.txt", "text/plain", "Two".toByteArray()))
+
+        assertTrue(viewModel.uiState.value.files.all { it.folderName == null })
+
+        // Creating an empty folder adds folder chip while leaving all existing files unfiled.
+        viewModel.createFolder("Legal")
+        assertEquals(listOf("Legal"), viewModel.uiState.value.availableFolders)
+        assertTrue(
+            "Creating empty folder must never modify folderName on existing files",
+            viewModel.uiState.value.files.all { it.folderName == null }
+        )
+        viewModel.selectFolderFilter("Legal")
+        assertEquals("Legal", viewModel.uiState.value.selectedFolder)
+        assertTrue(viewModel.uiState.value.filteredFiles.isEmpty())
+
+        // Write an orphaned encrypted PDF blob on disk and lock/re-unlock to trigger recovery.
+        viewModel.lockVault()
+        vaultBlobsDir.mkdirs()
+        val orphanPdf = "%PDF-1.6\nRecovered Orphan".toByteArray(Charsets.UTF_8)
+        File(vaultBlobsDir, "ab12cd34-lost.dat").outputStream().use { out ->
+            cryptoEngine.encryptStream(ByteArrayInputStream(orphanPdf), out)
+        }
+
+        viewModel.onAuthenticationSucceeded()
+        assertEquals(3, viewModel.uiState.value.files.size)
+        val recovered = viewModel.uiState.value.files.first { it.encryptedFileName == "ab12cd34-lost.dat" }
+        assertEquals("Recovered_ab12cd34.pdf", recovered.originalName)
+        assertEquals("application/pdf", recovered.mimeType)
+        assertEquals("Recovered 1 previous vault file", viewModel.uiState.value.statusMessage)
     }
 
     class TestDocumentProvider : ContentProvider() {

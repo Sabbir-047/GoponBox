@@ -188,6 +188,7 @@ class MainActivity : FragmentActivity() {
                     onLockClick = { viewModel.lockVault() },
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onSelectFolder = viewModel::selectFolderFilter,
+                    onCreateFolder = viewModel::createFolder,
                     onUpdateItemFolder = viewModel::updateItemFolder,
                     onNewNoteClick = { viewModel.openNewNoteEditor() },
                     onEditNoteFromViewer = viewModel::openEditNoteEditor,

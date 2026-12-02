@@ -10,6 +10,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import com.cactus.goponbox.data.db.FolderEntity
 import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.security.CryptoEngine
@@ -21,12 +22,17 @@ import java.io.FileNotFoundException
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -91,11 +97,32 @@ class VaultRepository internal constructor(
     private val tempDecryptedDir: File = File(appContext.cacheDir, DECRYPTED_TEMP_DIR)
     private val viewerEphemeralDir: File = File(appContext.cacheDir, VIEWER_EPHEMERAL_DIR)
     private val openPdfSessions = mutableSetOf<EphemeralPdfSession>()
+    private val recoveryMutex = Mutex()
 
     /**
      * Observes all encrypted vault items ordered newest-first.
      */
     fun observeVaultFiles(): Flow<List<VaultFileEntity>> = vaultDao.getAllFiles()
+
+    /**
+     * Observes all folder names across `vault_folders` and any existing `vault_files`, sorted case-insensitively.
+     */
+    fun observeFolderNames(): Flow<List<String>> = vaultDao.observeFolderNames()
+
+    /**
+     * Creates a persistent empty vault folder without modifying any existing file rows.
+     */
+    suspend fun createFolder(folderName: String): Result<String> = withContext(ioDispatcher) {
+        try {
+            val normalized = normalizeFolderName(folderName)
+                ?: throw IllegalArgumentException("Folder name must not be empty.")
+            vaultDao.insertFolder(FolderEntity(name = normalized, createdAt = System.currentTimeMillis()))
+            Result.success(normalized)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
 
     /**
      * Returns a point-in-time snapshot of all persisted vault entries on [ioDispatcher].
@@ -135,6 +162,7 @@ class VaultRepository internal constructor(
             } else {
                 mimeType.trim().ifBlank { DEFAULT_MIME_TYPE }
             }
+            val normalizedFolder = normalizeFolderName(folderName)
             val entity = VaultFileEntity(
                 id = id,
                 originalName = resolvedName,
@@ -143,9 +171,10 @@ class VaultRepository internal constructor(
                 fileSizeBytes = payload.size.toLong(),
                 createdAt = createdAt,
                 sourceUri = null,
-                folderName = normalizeFolderName(folderName),
+                folderName = normalizedFolder,
                 isNote = isNote
             )
+            ensureFolderPersisted(normalizedFolder, createdAt)
             vaultDao.insertFile(entity)
             entity
         } catch (t: Throwable) {
@@ -187,6 +216,7 @@ class VaultRepository internal constructor(
                 folderName = normalizedFolder,
                 isNote = true
             )
+            ensureFolderPersisted(normalizedFolder, entity.createdAt)
             vaultDao.insertFile(entity)
             Result.success(entity)
         } catch (t: Throwable) {
@@ -222,6 +252,7 @@ class VaultRepository internal constructor(
 
             replaceEncryptedBlobAtomically(targetBlob, payload)
 
+            ensureFolderPersisted(normalizedFolder)
             val updatedCount = vaultDao.updateNoteMetadata(
                 id = documentId,
                 originalName = normalizedTitle,
@@ -264,10 +295,83 @@ class VaultRepository internal constructor(
             if (updatedRows <= 0) {
                 throw NoSuchElementException("Vault entry not found for id: $documentId")
             }
+            ensureFolderPersisted(normalized)
             Result.success(normalized)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Result.failure(t)
+        }
+    }
+
+    /**
+     * Scans `filesDir/vault_blobs` for encrypted `*.dat` files that are not yet tracked in
+     * `vault_files`, verifies decryption with the active device Keystore key, infers content type
+     * from magic bytes without writing temp files to disk, and re-indexes recovered entries.
+     */
+    suspend fun recoverOrphanedBlobs(): Int = withContext(ioDispatcher) {
+        recoveryMutex.withLock {
+            if (!vaultBlobsDir.exists() || !vaultBlobsDir.isDirectory) {
+                return@withLock 0
+            }
+
+            val trackedFileNames = vaultDao.getAllEncryptedFileNames().toHashSet()
+            val untrackedBlobs = vaultBlobsDir.listFiles()
+                ?.filter { candidate ->
+                    candidate.isFile &&
+                        candidate.name.endsWith(".dat", ignoreCase = true) &&
+                        !candidate.name.endsWith(".tmp", ignoreCase = true) &&
+                        candidate.name !in trackedFileNames
+                }
+                ?.sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
+                .orEmpty()
+
+            var recoveredCount = 0
+            for (blob in untrackedBlobs) {
+                var decryptedBytes: ByteArray? = null
+                try {
+                    val out = ByteArrayOutputStream()
+                    blob.inputStream().use { input ->
+                        cryptoEngine.decryptStream(input, out)
+                    }
+                    val bytes = out.toByteArray()
+                    decryptedBytes = bytes
+
+                    val (mimeType, extension) = inferRecoveredType(bytes)
+                    val baseStem = blob.name.removeSuffix(".dat").removeSuffix(".DAT")
+                    val shortId = baseStem
+                        .replace(Regex("[^A-Za-z0-9_-]"), "")
+                        .take(8)
+                        .ifEmpty { UUID.randomUUID().toString().replace("-", "").take(8) }
+                    val entityId = if (baseStem.isNotBlank() && vaultDao.getFileById(baseStem) == null) {
+                        baseStem
+                    } else {
+                        UUID.randomUUID().toString()
+                    }
+                    val timestamp = blob.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+
+                    val entity = VaultFileEntity(
+                        id = entityId,
+                        originalName = "Recovered_$shortId.$extension",
+                        mimeType = mimeType,
+                        encryptedFileName = blob.name,
+                        fileSizeBytes = bytes.size.toLong(),
+                        createdAt = timestamp,
+                        sourceUri = null,
+                        folderName = null,
+                        isNote = false
+                    )
+                    vaultDao.insertFile(entity)
+                    trackedFileNames.add(blob.name)
+                    recoveredCount++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Ignore unreadable/tampered/foreign-key blobs so vault unlock never fails.
+                } finally {
+                    decryptedBytes?.fill(0)
+                }
+            }
+            recoveredCount
         }
     }
 
@@ -761,6 +865,76 @@ class VaultRepository internal constructor(
                 stagingBlob.delete()
             }
         }
+    }
+
+    private suspend fun ensureFolderPersisted(
+        folderName: String?,
+        createdAt: Long = System.currentTimeMillis()
+    ) {
+        if (folderName != null) {
+            vaultDao.insertFolder(FolderEntity(name = folderName, createdAt = createdAt))
+        }
+    }
+
+    internal fun inferRecoveredType(bytes: ByteArray): Pair<String, String> {
+        return when {
+            bytes.size >= 5 &&
+                bytes[0] == '%'.code.toByte() &&
+                bytes[1] == 'P'.code.toByte() &&
+                bytes[2] == 'D'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte() &&
+                bytes[4] == '-'.code.toByte() -> "application/pdf" to "pdf"
+
+            bytes.size >= 3 &&
+                bytes[0] == 0xFF.toByte() &&
+                bytes[1] == 0xD8.toByte() &&
+                bytes[2] == 0xFF.toByte() -> "image/jpeg" to "jpg"
+
+            bytes.size >= 4 &&
+                bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() &&
+                bytes[2] == 0x4E.toByte() &&
+                bytes[3] == 0x47.toByte() -> "image/png" to "png"
+
+            bytes.size >= 12 &&
+                bytes[0] == 'R'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == 'F'.code.toByte() &&
+                bytes[8] == 'W'.code.toByte() &&
+                bytes[9] == 'E'.code.toByte() &&
+                bytes[10] == 'B'.code.toByte() &&
+                bytes[11] == 'P'.code.toByte() -> "image/webp" to "webp"
+
+            bytes.size >= 8 &&
+                bytes[4] == 'f'.code.toByte() &&
+                bytes[5] == 't'.code.toByte() &&
+                bytes[6] == 'y'.code.toByte() &&
+                bytes[7] == 'p'.code.toByte() -> "video/mp4" to "mp4"
+
+            bytes.isNotEmpty() && isValidPrintableUtf8(bytes) -> "text/plain" to "txt"
+
+            else -> DEFAULT_MIME_TYPE to "bin"
+        }
+    }
+
+    private fun isValidPrintableUtf8(bytes: ByteArray): Boolean {
+        val decoded = try {
+            Charsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+        } catch (_: CharacterCodingException) {
+            return false
+        }
+        for (i in 0 until decoded.length) {
+            val ch = decoded[i]
+            val code = ch.code
+            if (code == 0x7F || ch == '\uFFFD') return false
+            if (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') return false
+        }
+        return true
     }
 
     internal fun sanitizeNoteTitle(rawTitle: String): String {

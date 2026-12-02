@@ -80,6 +80,7 @@ class VaultEndToEndTest {
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
     private lateinit var viewerEphemeralDir: File
+    private lateinit var cryptoEngine: CryptoEngine
     private var fakeNowMs: Long = 3_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -110,7 +111,7 @@ class VaultEndToEndTest {
 
         val testKey = generateTestKey()
         val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
-        val cryptoEngine = CryptoEngine(keystoreManager)
+        cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -938,6 +939,57 @@ class VaultEndToEndTest {
             assertEquals("", activityViewModel.uiState.value.searchQuery)
             assertNull(activityViewModel.uiState.value.selectedFolder)
             assertNull(activityViewModel.uiState.value.noteEditorState)
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun emptyFolderCreationAndOrphanBlobRecoveryEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activityViewModel = controller.get().viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.importDocument(
+                registerSafDocument("e2e-keep", "Original.pdf", "application/pdf", "%PDF-1.4\nKeep".toByteArray())
+            )
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+            assertNull(activityViewModel.uiState.value.files.first().folderName)
+
+            // 1. Creating an empty folder via createFolder adds chip cleanly and leaves first file untouched.
+            activityViewModel.createFolder("Archives")
+            assertEquals(listOf("Archives"), activityViewModel.uiState.value.availableFolders)
+            assertNull(activityViewModel.uiState.value.files.first().folderName)
+
+            // 2. Orphaned encrypted PNG blob on disk is auto-recovered upon vault unlock.
+            activityViewModel.lockVault()
+            vaultBlobsDir.mkdirs()
+            val pngPayload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00)
+            File(vaultBlobsDir, "legacy99.dat").outputStream().use { out ->
+                cryptoEngine.encryptStream(ByteArrayInputStream(pngPayload), out)
+            }
+
+            activityViewModel.onAuthenticationSucceeded()
+            val allFiles = activityViewModel.uiState.value.files
+            assertEquals(2, allFiles.size)
+            val recoveredPng = allFiles.first { it.encryptedFileName == "legacy99.dat" }
+            assertEquals("Recovered_legacy99.png", recoveredPng.originalName)
+            assertEquals("image/png", recoveredPng.mimeType)
+            assertArrayEquals(pngPayload, repository.decryptDocumentBytes(recoveredPng.id))
+            assertEquals("Recovered 1 previous vault file", activityViewModel.uiState.value.statusMessage)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
 
             controller.pause().stop().destroy()
         } finally {

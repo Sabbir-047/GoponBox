@@ -180,6 +180,7 @@ fun VaultRootScreen(
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFolder: (String?) -> Unit = {},
+    onCreateFolder: (String) -> Unit = {},
     onUpdateItemFolder: (String, String?) -> Unit = { _, _ -> },
     onNewNoteClick: () -> Unit = {},
     onEditNoteFromViewer: (String) -> Unit = {},
@@ -224,6 +225,7 @@ fun VaultRootScreen(
                     onLockClick = onLockClick,
                     onSearchQueryChange = onSearchQueryChange,
                     onSelectFolder = onSelectFolder,
+                    onCreateFolder = onCreateFolder,
                     onUpdateItemFolder = onUpdateItemFolder,
                     onNewNoteClick = onNewNoteClick,
                     onImportClick = onImportClick,
@@ -655,6 +657,7 @@ private fun UnlockedVaultScreen(
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFolder: (String?) -> Unit,
+    onCreateFolder: (String) -> Unit,
     onUpdateItemFolder: (String, String?) -> Unit,
     onNewNoteClick: () -> Unit,
     onImportClick: () -> Unit,
@@ -673,6 +676,7 @@ private fun UnlockedVaultScreen(
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingFolderTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
     var showPinSecurityDialog by remember { mutableStateOf(false) }
     var showBackupRestoreDialog by remember { mutableStateOf(false) }
     val filteredFiles = uiState.filteredFiles
@@ -907,14 +911,7 @@ private fun UnlockedVaultScreen(
 
                 item(key = "add_folder_chip") {
                     AssistChip(
-                        onClick = {
-                            val candidate = filteredFiles.firstOrNull() ?: uiState.files.firstOrNull()
-                            if (candidate != null) {
-                                pendingFolderTarget = candidate
-                            } else {
-                                onNewNoteClick()
-                            }
-                        },
+                        onClick = { showCreateFolderDialog = true },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.CreateNewFolder,
@@ -1038,6 +1035,16 @@ private fun UnlockedVaultScreen(
                 }
             }
         }
+    }
+
+    if (showCreateFolderDialog) {
+        CreateFolderDialog(
+            onDismiss = { showCreateFolderDialog = false },
+            onConfirmCreate = { folderName ->
+                onCreateFolder(folderName)
+                showCreateFolderDialog = false
+            }
+        )
     }
 
     pendingFolderTarget?.let { target ->
@@ -1668,6 +1675,78 @@ private fun NoteEditorDialog(
                 enabled = !editorState.isSaving,
                 onClick = wipeAndDismiss
             ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CreateFolderDialog(
+    onDismiss: () -> Unit,
+    onConfirmCreate: (String) -> Unit
+) {
+    var folderNameInput by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create Folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Create an empty folder to organize encrypted documents and notes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = folderNameInput,
+                    onValueChange = {
+                        folderNameInput = it
+                        localError = null
+                    },
+                    label = { Text("Folder name") },
+                    placeholder = { Text("e.g., Finance, Identity, Legal") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                localError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = folderNameInput.trim()
+                    when {
+                        trimmed.isEmpty() ->
+                            localError = "Folder name must not be empty."
+                        trimmed == VaultUiState.NOTES_FILTER_TOKEN ->
+                            localError = "That folder name is reserved."
+                        else ->
+                            onConfirmCreate(trimmed)
+                    }
+                }
+            ) {
+                Text("Create", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
                 Text("Cancel")
             }
         }

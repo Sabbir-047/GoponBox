@@ -5,6 +5,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.BiometricAuthResult
@@ -52,18 +53,44 @@ class VaultViewModel(
         viewModelScope.launch {
             repository.observeVaultFiles().collect { files ->
                 _uiState.update { state ->
-                    val currentFolder = state.selectedFolder
-                    val keepSelectedFolder = currentFolder == null ||
-                        currentFolder == VaultUiState.NOTES_FILTER_TOKEN ||
-                        files.any { it.folderName == currentFolder }
                     state.copy(
                         files = files,
-                        selectedFolder = if (keepSelectedFolder) currentFolder else null
+                        selectedFolder = resolveRetainedFolderFilter(
+                            selectedFolder = state.selectedFolder,
+                            persistedFolders = state.folders,
+                            files = files
+                        )
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.observeFolderNames().collect { folderNames ->
+                _uiState.update { state ->
+                    state.copy(
+                        folders = folderNames,
+                        selectedFolder = resolveRetainedFolderFilter(
+                            selectedFolder = state.selectedFolder,
+                            persistedFolders = folderNames,
+                            files = state.files
+                        )
                     )
                 }
             }
         }
         refreshPinState()
+    }
+
+    private fun resolveRetainedFolderFilter(
+        selectedFolder: String?,
+        persistedFolders: List<String>,
+        files: List<VaultFileEntity>
+    ): String? {
+        if (selectedFolder == null || selectedFolder == VaultUiState.NOTES_FILTER_TOKEN) {
+            return selectedFolder
+        }
+        val existsInVault = selectedFolder in persistedFolders || files.any { it.folderName == selectedFolder }
+        return if (existsInVault) selectedFolder else null
     }
 
     /**
@@ -109,12 +136,31 @@ class VaultViewModel(
                 errorMessage = null
             )
         }
-        val manager = pinSecurityManager ?: return
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                manager.resetFailedAttempts()
+            pinSecurityManager?.let { manager ->
+                withContext(ioDispatcher) {
+                    manager.resetFailedAttempts()
+                }
+                refreshPinState()
             }
-            refreshPinState()
+            val recoveredCount = try {
+                repository.recoverOrphanedBlobs()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                0
+            }
+            if (recoveredCount > 0 && _uiState.value.isUnlocked) {
+                _uiState.update { state ->
+                    if (!state.isUnlocked || state.statusMessage != null) {
+                        state
+                    } else {
+                        state.copy(
+                            statusMessage = "Recovered $recoveredCount previous vault file${if (recoveredCount == 1) "" else "s"}"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -502,6 +548,35 @@ class VaultViewModel(
     fun selectFolderFilter(folder: String?) {
         val normalized = folder?.trim()?.takeIf { it.isNotEmpty() }
         _uiState.update { it.copy(selectedFolder = normalized) }
+    }
+
+    /**
+     * Creates a persistent empty vault folder without modifying any existing file rows.
+     */
+    fun createFolder(folderName: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before creating folders.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.createFolder(folderName)
+            result.fold(
+                onSuccess = { createdName ->
+                    _uiState.update {
+                        it.copy(statusMessage = "Created folder \"$createdName\".")
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to create folder.")
+                    }
+                }
+            )
+        }
     }
 
     /**

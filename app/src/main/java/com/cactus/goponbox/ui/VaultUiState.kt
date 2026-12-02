@@ -29,6 +29,7 @@ data class VaultUiState(
     val isVerifyingPin: Boolean = false,
     val openPinSettingsRequested: Boolean = false,
     val files: List<VaultFileEntity> = emptyList(),
+    val folders: List<String> = emptyList(),
     val searchQuery: String = "",
     val selectedFolder: String? = null,
     val noteEditorState: NoteEditorState? = null,
@@ -50,11 +51,10 @@ data class VaultUiState(
     val pendingBackupImportUri: Uri? = null
 ) {
     /**
-     * Sorted distinct folder labels present across the vault's items.
+     * Sorted distinct folder labels across persisted empty folders and vault items.
      */
     val availableFolders: List<String>
-        get() = files
-            .mapNotNull { it.folderName?.trim()?.takeIf(String::isNotEmpty) }
+        get() = (folders + files.mapNotNull { it.folderName?.trim()?.takeIf(String::isNotEmpty) })
             .distinct()
             .sortedBy { it.lowercase(Locale.US) }
 
