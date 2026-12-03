@@ -4,13 +4,15 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * Application-private Room SQLite database (`vault.db`) storing encrypted file metadata.
+ * Application-private Room SQLite database (`vault.db`) storing encrypted file and folder metadata.
  */
 @Database(
-    entities = [VaultFileEntity::class],
-    version = 2,
+    entities = [VaultFileEntity::class, FolderEntity::class],
+    version = 5,
     exportSchema = false
 )
 abstract class VaultDatabase : RoomDatabase() {
@@ -23,6 +25,49 @@ abstract class VaultDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: VaultDatabase? = null
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vault_files ADD COLUMN sourceUri TEXT DEFAULT NULL")
+            }
+        }
+
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vault_files ADD COLUMN folderName TEXT DEFAULT NULL")
+                db.execSQL("ALTER TABLE vault_files ADD COLUMN isNote INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS vault_folders (name TEXT NOT NULL PRIMARY KEY, createdAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO vault_folders (name, createdAt)
+                    SELECT DISTINCT folderName, MIN(createdAt)
+                    FROM vault_files
+                    WHERE folderName IS NOT NULL AND TRIM(folderName) != ''
+                    GROUP BY folderName
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vault_files ADD COLUMN isDecoy INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5
+        )
+
         /**
          * Returns the thread-safe singleton [VaultDatabase] instance backed by `vault.db`.
          */
@@ -33,7 +78,7 @@ abstract class VaultDatabase : RoomDatabase() {
                     VaultDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(*ALL_MIGRATIONS)
                     .build()
                     .also { INSTANCE = it }
             }

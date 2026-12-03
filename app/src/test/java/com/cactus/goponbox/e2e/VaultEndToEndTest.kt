@@ -12,6 +12,9 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Looper
 import android.provider.OpenableColumns
@@ -30,6 +33,8 @@ import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.PinSecurityManager
+import com.cactus.goponbox.security.VaultBackupManager
+import com.cactus.goponbox.ui.VaultUiState
 import com.cactus.goponbox.ui.VaultViewModel
 import com.cactus.goponbox.ui.VaultViewerContent
 import com.cactus.goponbox.ui.VaultViewerFormat
@@ -60,6 +65,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSensor
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -78,6 +84,7 @@ class VaultEndToEndTest {
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
     private lateinit var viewerEphemeralDir: File
+    private lateinit var cryptoEngine: CryptoEngine
     private var fakeNowMs: Long = 3_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -108,7 +115,7 @@ class VaultEndToEndTest {
 
         val testKey = generateTestKey()
         val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
-        val cryptoEngine = CryptoEngine(keystoreManager)
+        cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -734,6 +741,406 @@ class VaultEndToEndTest {
 
             controller.pause().stop().destroy()
         } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun gboxBackupExportAndImportPickerLifecyclePreservesUnlockAndRestoresVault() = runTest(testDispatcher) {
+        val backupFile = File(context.cacheDir, "e2e-export-vault.gbox")
+        backupFile.delete()
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            val pdfBytes = "%PDF-1.4\n1 0 obj\nIdentity Payload\n".toByteArray(Charsets.UTF_8)
+            val txtBytes = "Vault recovery instructions — confidential".toByteArray(Charsets.UTF_8)
+            activityViewModel.importDocument(registerSafDocument("b1", "National_ID.pdf", "application/pdf", pdfBytes))
+            activityViewModel.importDocument(registerSafDocument("b2", "Recovery_Notes.txt", "text/plain", txtBytes))
+            assertEquals(2, activityViewModel.uiState.value.files.size)
+
+            // 1. Export backup -> SAF CREATE_DOCUMENT picker keeps vault unlocked across onStop().
+            activityViewModel.requestBackupExport("strong-passphrase-1", "strong-passphrase-1")
+            val exportFileName = activityViewModel.uiState.value.pendingBackupExportFileName
+            assertNotNull(exportFileName)
+            assertTrue(exportFileName!!.startsWith("goponbox-backup-"))
+            assertTrue(exportFileName.endsWith(".gbox"))
+            activityViewModel.consumePendingBackupExportRequest()
+            assertNull(activityViewModel.uiState.value.pendingBackupExportFileName)
+
+            activity.launchBackupExportPicker(exportFileName)
+            val exportPickerRequest = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Backup export picker intent must be launched", exportPickerRequest)
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, exportPickerRequest.intent.action)
+            assertEquals("application/octet-stream", exportPickerRequest.intent.type)
+            assertEquals(exportFileName, exportPickerRequest.intent.getStringExtra(Intent.EXTRA_TITLE))
+
+            controller.pause().stop()
+            assertTrue(
+                "Launching .gbox export picker must keep vault unlocked across onStop()",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            controller.restart().start().resume()
+
+            val backupUri = Uri.fromFile(backupFile)
+            activity.onBackupExportPickerResult(Activity.RESULT_OK, backupUri)
+            assertFalse(activityViewModel.uiState.value.isBackingUp)
+            assertTrue(backupFile.exists())
+            val archiveBytes = backupFile.readBytes()
+            assertTrue("Encrypted .gbox archive must exceed binary header length", archiveBytes.size > 33)
+            assertArrayEquals(VaultBackupManager.MAGIC_BYTES, archiveBytes.copyOfRange(0, 4))
+            assertEquals(VaultBackupManager.FORMAT_VERSION, archiveBytes[4])
+
+            // 2. Wipe existing vault entries, then launch import picker -> preserves unlock across onStop().
+            activityViewModel.uiState.value.files.toList().forEach { entity ->
+                activityViewModel.deleteDocument(entity.id)
+            }
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            activityViewModel.requestBackupImportPicker()
+            assertTrue(activityViewModel.uiState.value.pendingBackupImportPicker)
+            activityViewModel.consumePendingBackupImportPicker()
+            assertFalse(activityViewModel.uiState.value.pendingBackupImportPicker)
+
+            activity.launchBackupImportPicker()
+            val importPickerRequest = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Backup import picker intent must be launched", importPickerRequest)
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, importPickerRequest.intent.action)
+
+            controller.pause().stop()
+            assertTrue(
+                "Launching .gbox import picker must keep vault unlocked across onStop()",
+                activityViewModel.uiState.value.isUnlocked
+            )
+            controller.restart().start().resume()
+
+            activity.onBackupImportPickerResult(backupUri)
+            assertEquals(backupUri, activityViewModel.uiState.value.pendingBackupImportUri)
+
+            // 3. Wrong passphrase rejects restore safely without altering empty vault.
+            activityViewModel.confirmBackupImport("wrong-passphrase")
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            assertEquals(backupUri, activityViewModel.uiState.value.pendingBackupImportUri)
+            activityViewModel.clearMessages()
+
+            // 4. Correct passphrase restores all items with exact decrypted bytes.
+            activityViewModel.confirmBackupImport("strong-passphrase-1")
+            assertNull(activityViewModel.uiState.value.errorMessage)
+            assertNull(activityViewModel.uiState.value.pendingBackupImportUri)
+            assertFalse(activityViewModel.uiState.value.isRestoringBackup)
+
+            val restoredFiles = activityViewModel.uiState.value.files
+            assertEquals(2, restoredFiles.size)
+            val restoredPdf = restoredFiles.first { it.originalName == "National_ID.pdf" }
+            val restoredTxt = restoredFiles.first { it.originalName == "Recovery_Notes.txt" }
+            assertArrayEquals(pdfBytes, repository.decryptDocumentBytes(restoredPdf.id))
+            assertArrayEquals(txtBytes, repository.decryptDocumentBytes(restoredTxt.id))
+
+            activityViewModel.lockVault()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertNull(activityViewModel.uiState.value.pendingBackupImportUri)
+            assertNull(activityViewModel.uiState.value.pendingBackupExportFileName)
+
+            controller.pause().stop().destroy()
+        } finally {
+            backupFile.delete()
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun encryptedNoteCreationFolderSearchFilteringAndLockResetEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activityViewModel = controller.get().viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Create an encrypted note inside "Recovery" folder.
+            activityViewModel.openNewNoteEditor()
+            assertNotNull(activityViewModel.uiState.value.noteEditorState)
+            activityViewModel.saveNote(
+                title = "Master Recovery Note",
+                content = "Line A\nLine B — secret",
+                folderName = "Recovery"
+            )
+            assertNull(activityViewModel.uiState.value.noteEditorState)
+
+            val noteEntity = activityViewModel.uiState.value.files.single()
+            assertTrue(noteEntity.isNote)
+            assertEquals("Recovery", noteEntity.folderName)
+            assertEquals("text/plain", noteEntity.mimeType)
+
+            // 2. Import a PDF and move it to folder "Finance".
+            val pdfBytes = "%PDF-1.4\nTax Return".toByteArray(Charsets.UTF_8)
+            activityViewModel.importDocument(
+                registerSafDocument("e2e-tax", "Tax_2026.pdf", "application/pdf", pdfBytes)
+            )
+            val pdfEntity = activityViewModel.uiState.value.files.first { it.originalName == "Tax_2026.pdf" }
+            activityViewModel.updateItemFolder(pdfEntity.id, "Finance")
+            assertEquals(listOf("Finance", "Recovery"), activityViewModel.uiState.value.availableFolders)
+
+            // 3. Open the note in zero-leak in-app viewer -> edit & re-encrypt -> viewer refreshes cleanly.
+            activityViewModel.requestOpenDocument(noteEntity.id)
+            val readerState = activityViewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+            assertTrue(readerState.document.isNote)
+            assertEquals("Line A\nLine B — secret", readerState.text)
+
+            activityViewModel.openEditNoteEditor(noteEntity.id)
+            assertEquals(noteEntity.id, activityViewModel.uiState.value.noteEditorState?.documentId)
+            activityViewModel.saveNote(
+                title = "Master Recovery v2",
+                content = "Rotated vault secret",
+                folderName = "Security"
+            )
+            val updatedReader = activityViewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+            assertEquals("Master Recovery v2", updatedReader.document.originalName)
+            assertEquals("Security", updatedReader.document.folderName)
+            assertEquals("Rotated vault secret", updatedReader.text)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            activityViewModel.closeDocumentViewer()
+
+            // 4. Filter by Notes, folder, and live search query together.
+            activityViewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+            assertEquals(listOf("Master Recovery v2"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            activityViewModel.selectFolderFilter("Finance")
+            assertEquals(listOf("Tax_2026.pdf"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            activityViewModel.selectFolderFilter(null)
+            activityViewModel.updateSearchQuery("Security")
+            assertEquals(listOf("Master Recovery v2"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            // 5. Locking while search & note editor are active clears transient state and keeps ciphertexts intact.
+            activityViewModel.openNewNoteEditor()
+            assertNotNull(activityViewModel.uiState.value.noteEditorState)
+            activityViewModel.lockVault()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertEquals("", activityViewModel.uiState.value.searchQuery)
+            assertNull(activityViewModel.uiState.value.selectedFolder)
+            assertNull(activityViewModel.uiState.value.noteEditorState)
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun emptyFolderCreationAndOrphanBlobRecoveryEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activityViewModel = controller.get().viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.importDocument(
+                registerSafDocument("e2e-keep", "Original.pdf", "application/pdf", "%PDF-1.4\nKeep".toByteArray())
+            )
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+            assertNull(activityViewModel.uiState.value.files.first().folderName)
+
+            // 1. Creating an empty folder via createFolder adds chip cleanly and leaves first file untouched.
+            activityViewModel.createFolder("Archives")
+            assertEquals(listOf("Archives"), activityViewModel.uiState.value.availableFolders)
+            assertNull(activityViewModel.uiState.value.files.first().folderName)
+
+            // 2. Orphaned encrypted PNG blob on disk is auto-recovered upon vault unlock.
+            activityViewModel.lockVault()
+            vaultBlobsDir.mkdirs()
+            val pngPayload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00)
+            File(vaultBlobsDir, "legacy99.dat").outputStream().use { out ->
+                cryptoEngine.encryptStream(ByteArrayInputStream(pngPayload), out)
+            }
+
+            activityViewModel.onAuthenticationSucceeded()
+            val allFiles = activityViewModel.uiState.value.files
+            assertEquals(2, allFiles.size)
+            val recoveredPng = allFiles.first { it.encryptedFileName == "legacy99.dat" }
+            assertEquals("Recovered_legacy99.png", recoveredPng.originalName)
+            assertEquals("image/png", recoveredPng.mimeType)
+            assertArrayEquals(pngPayload, repository.decryptDocumentBytes(recoveredPng.id))
+            assertEquals("Recovered 1 previous vault file", activityViewModel.uiState.value.statusMessage)
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun decoyPinIsolationAndFaceDownPanicLockSensorLifecycleEndToEnd() = runTest(testDispatcher) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val accelerometer = ShadowSensor.newInstance(Sensor.TYPE_ACCELEROMETER)
+        Shadows.shadowOf(sensorManager).addSensor(Sensor.TYPE_ACCELEROMETER, accelerometer)
+
+        fun buildAccelEvent(x: Float, y: Float, z: Float): SensorEvent {
+            val ctor = SensorEvent::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+            return ctor.newInstance(3).apply {
+                this.sensor = accelerometer
+                this.values[0] = x
+                this.values[1] = y
+                this.values[2] = z
+            }
+        }
+
+        val decoyBackupFile = File(context.cacheDir, "e2e-decoy-export.gbox")
+        decoyBackupFile.delete()
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            // 1. Locked initially -> accelerometer must NOT be registered.
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activity.isPanicSensorRegistered)
+
+            // 2. Unlock primary mode, set Primary + Decoy PIN, and create a real secret note.
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isPanicLockEnabled)
+            assertTrue(activity.isPanicSensorRegistered)
+
+            activityViewModel.setVaultPin("1234", "1234")
+            activityViewModel.setDecoyPin("9876", "9876")
+            assertTrue(activityViewModel.uiState.value.isDecoyPinConfigured)
+            activityViewModel.saveNote(
+                title = "Real Vault Note",
+                content = "Top Secret Real Content",
+                folderName = "PrimaryFolder"
+            )
+            assertEquals(1, activityViewModel.uiState.value.files.size)
+
+            // 3. Launching SAF document picker unregisters panic sensor; result re-arms it.
+            activity.launchOpenDocumentPicker()
+            assertTrue(activity.isLaunchingDocumentPicker)
+            assertFalse(activity.isPanicSensorRegistered)
+            activity.onDocumentPickerResult(null)
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activity.isPanicSensorRegistered)
+
+            // 4. Face-down sensor transition locks vault (and initial face-down sample alone does not).
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 0f, -9.8f))
+            assertTrue("Initial face-down sample must not trigger instant lock", activityViewModel.uiState.value.isUnlocked)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 3.0f, 9.2f))
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0.2f, -0.3f, -9.5f))
+            assertFalse("Upright -> face-down transition must panic-lock vault", activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activity.isPanicSensorRegistered)
+
+            // 5. Unlock with Decoy PIN -> enters isolated decoy mode, real items absent, sensor active.
+            activityViewModel.unlockWithPin("9876")
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+            assertTrue(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(activity.isPanicSensorRegistered)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            assertTrue(activityViewModel.uiState.value.availableFolders.isEmpty())
+
+            // Create decoy note & export decoy backup -> must NOT leak real vault items.
+            activityViewModel.saveNote(title = "Decoy Note", content = "Harmless text", folderName = "Public")
+            assertEquals(listOf("Decoy Note"), activityViewModel.uiState.value.files.map { it.originalName })
+
+            activityViewModel.requestBackupExport("decoy-pass-1", "decoy-pass-1")
+            activityViewModel.consumePendingBackupExportRequest()
+            activity.onBackupExportPickerResult(Activity.RESULT_OK, Uri.fromFile(decoyBackupFile))
+            assertTrue(decoyBackupFile.exists())
+
+            // Verify exported .gbox backup contains ONLY Decoy Note when imported into a fresh vault check.
+            val blobsBeforeCheck = vaultBlobsDir.list()?.toSet().orEmpty()
+            val checkDb = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
+                .allowMainThreadQueries()
+                .setQueryExecutor(directExecutor)
+                .setTransactionExecutor(directExecutor)
+                .build()
+            try {
+                val freshRepo = VaultRepository(
+                    context = context,
+                    vaultDao = checkDb.vaultDao(),
+                    cryptoEngine = cryptoEngine,
+                    ioDispatcher = testDispatcher
+                )
+                val backupMgr = VaultBackupManager(freshRepo, ioDispatcher = testDispatcher)
+                val imported = backupMgr.importBackup(
+                    "decoy-pass-1".toCharArray(),
+                    decoyBackupFile.inputStream()
+                )
+                assertEquals(1, imported.importedCount)
+                assertEquals(
+                    listOf("Decoy Note"),
+                    freshRepo.getVaultFilesSnapshot(isDecoy = false).map { it.originalName }
+                )
+            } finally {
+                checkDb.close()
+                vaultBlobsDir.listFiles()
+                    ?.filter { it.name !in blobsBeforeCheck }
+                    ?.forEach { it.delete() }
+            }
+
+            // 6. Disabling panic lock unregisters accelerometer immediately and persists across restart.
+            activityViewModel.setPanicLockEnabled(false)
+            assertFalse(activityViewModel.uiState.value.isPanicLockEnabled)
+            assertFalse(activity.isPanicSensorRegistered)
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 3.0f, 9.2f))
+            activity.panicSensorListener.onSensorChanged(buildAccelEvent(0f, 0f, -9.8f))
+            assertTrue("Vault must remain unlocked when panic lock is disabled", activityViewModel.uiState.value.isUnlocked)
+
+            controller.pause().stop().destroy()
+
+            val controller2 = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            assertFalse(controller2.get().viewModel.uiState.value.isPanicLockEnabled)
+            controller2.get().viewModel.onAuthenticationSucceeded()
+            assertFalse(controller2.get().isPanicSensorRegistered)
+            assertEquals(listOf("Real Vault Note"), controller2.get().viewModel.uiState.value.files.map { it.originalName })
+            controller2.get().viewModel.setPanicLockEnabled(true)
+            controller2.pause().stop().destroy()
+        } finally {
+            decoyBackupFile.delete()
             MainActivity.viewModelFactoryOverride = null
         }
     }

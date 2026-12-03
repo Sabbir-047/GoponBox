@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -26,17 +27,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -44,6 +51,9 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +62,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -163,9 +174,23 @@ fun VaultRootScreen(
     onPinSubmit: () -> Unit = {},
     onSetVaultPin: (String, String) -> Unit = { _, _ -> },
     onRemoveVaultPin: () -> Unit = {},
+    onSetDecoyPin: (String, String) -> Unit = { _, _ -> },
+    onRemoveDecoyPin: () -> Unit = {},
+    onSetPanicLockEnabled: (Boolean) -> Unit = {},
     onConsumePinSettingsRequest: () -> Unit = {},
+    onRequestBackupExport: (String, String) -> Unit = { _, _ -> },
+    onRequestBackupImportPicker: () -> Unit = {},
+    onConfirmBackupImport: (String) -> Unit = {},
+    onCancelBackupImport: () -> Unit = {},
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSelectFolder: (String?) -> Unit = {},
+    onCreateFolder: (String) -> Unit = {},
+    onUpdateItemFolder: (String, String?) -> Unit = { _, _ -> },
+    onNewNoteClick: () -> Unit = {},
+    onEditNoteFromViewer: (String) -> Unit = {},
+    onSaveNote: (String, String, String?) -> Unit = { _, _, _ -> },
+    onDismissNoteEditor: () -> Unit = {},
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
     onCloseViewer: () -> Unit = {},
@@ -196,21 +221,42 @@ fun VaultRootScreen(
                     content = viewerContent,
                     onClose = onCloseViewer,
                     onLockVault = onLockClick,
-                    onOpenExternally = onOpenDocumentExternally
+                    onOpenExternally = onOpenDocumentExternally,
+                    onEditNote = { onEditNoteFromViewer(viewerContent.document.id) }
                 )
             } else {
                 UnlockedVaultScreen(
                     uiState = uiState,
                     onLockClick = onLockClick,
                     onSearchQueryChange = onSearchQueryChange,
+                    onSelectFolder = onSelectFolder,
+                    onCreateFolder = onCreateFolder,
+                    onUpdateItemFolder = onUpdateItemFolder,
+                    onNewNoteClick = onNewNoteClick,
                     onImportClick = onImportClick,
                     onOpenDocument = onOpenDocument,
                     onRestoreDocument = onRestoreDocument,
                     onDeleteDocument = onDeleteDocument,
                     onSetVaultPin = onSetVaultPin,
                     onRemoveVaultPin = onRemoveVaultPin,
+                    onSetDecoyPin = onSetDecoyPin,
+                    onRemoveDecoyPin = onRemoveDecoyPin,
+                    onSetPanicLockEnabled = onSetPanicLockEnabled,
                     onConsumePinSettingsRequest = onConsumePinSettingsRequest,
+                    onRequestBackupExport = onRequestBackupExport,
+                    onRequestBackupImportPicker = onRequestBackupImportPicker,
+                    onConfirmBackupImport = onConfirmBackupImport,
+                    onCancelBackupImport = onCancelBackupImport,
                     onClearMessages = onClearMessages
+                )
+            }
+
+            uiState.noteEditorState?.let { editorState ->
+                NoteEditorDialog(
+                    editorState = editorState,
+                    availableFolders = uiState.availableFolders,
+                    onDismiss = onDismissNoteEditor,
+                    onSave = onSaveNote
                 )
             }
         }
@@ -618,19 +664,35 @@ private fun UnlockedVaultScreen(
     uiState: VaultUiState,
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSelectFolder: (String?) -> Unit,
+    onCreateFolder: (String) -> Unit,
+    onUpdateItemFolder: (String, String?) -> Unit,
+    onNewNoteClick: () -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
     onRestoreDocument: (String) -> Unit,
     onDeleteDocument: (String) -> Unit,
     onSetVaultPin: (String, String) -> Unit,
     onRemoveVaultPin: () -> Unit,
+    onSetDecoyPin: (String, String) -> Unit,
+    onRemoveDecoyPin: () -> Unit,
+    onSetPanicLockEnabled: (Boolean) -> Unit,
     onConsumePinSettingsRequest: () -> Unit,
+    onRequestBackupExport: (String, String) -> Unit,
+    onRequestBackupImportPicker: () -> Unit,
+    onConfirmBackupImport: (String) -> Unit,
+    onCancelBackupImport: () -> Unit,
     onClearMessages: () -> Unit
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var pendingFolderTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
     var showPinSecurityDialog by remember { mutableStateOf(false) }
+    var showBackupRestoreDialog by remember { mutableStateOf(false) }
     val filteredFiles = uiState.filteredFiles
+    val availableFolders = uiState.availableFolders
+    val notesCount = remember(uiState.files) { uiState.files.count { it.isNote } }
 
     LaunchedEffect(uiState.openPinSettingsRequested) {
         if (uiState.openPinSettingsRequested) {
@@ -661,7 +723,7 @@ private fun UnlockedVaultScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "${uiState.files.size} encrypted document${if (uiState.files.size == 1) "" else "s"}",
+                                text = "${uiState.files.size} encrypted item${if (uiState.files.size == 1) "" else "s"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -669,6 +731,16 @@ private fun UnlockedVaultScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { showBackupRestoreDialog = true },
+                        enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Archive,
+                            contentDescription = "Backup & Restore (.gbox)",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { showPinSecurityDialog = true }) {
                         Icon(
                             imageVector = Icons.Rounded.Key,
@@ -699,28 +771,56 @@ private fun UnlockedVaultScreen(
             )
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { if (!uiState.isImporting && !uiState.isRestoring) onImportClick() },
-                containerColor = Emerald500,
-                contentColor = Emerald950,
-                icon = {
-                    if (uiState.isImporting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = Emerald950
+            val actionsEnabled = !uiState.isImporting && !uiState.isRestoring && !uiState.isBackingUp && !uiState.isRestoringBackup
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        if (actionsEnabled) {
+                            onNewNoteClick()
+                        }
+                    },
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    icon = {
+                        Icon(imageVector = Icons.Rounded.EditNote, contentDescription = null)
+                    },
+                    text = {
+                        Text(
+                            text = "+ New Note",
+                            fontWeight = FontWeight.SemiBold
                         )
-                    } else {
-                        Icon(imageVector = Icons.Rounded.Add, contentDescription = null)
                     }
-                },
-                text = {
-                    Text(
-                        text = if (uiState.isImporting) "Encrypting..." else "Import Document",
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            )
+                )
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        if (actionsEnabled) {
+                            onImportClick()
+                        }
+                    },
+                    containerColor = Emerald500,
+                    contentColor = Emerald950,
+                    icon = {
+                        if (uiState.isImporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Emerald950
+                            )
+                        } else {
+                            Icon(imageVector = Icons.Rounded.Add, contentDescription = null)
+                        }
+                    },
+                    text = {
+                        Text(
+                            text = if (uiState.isImporting) "Encrypting..." else "Import Document",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -733,7 +833,7 @@ private fun UnlockedVaultScreen(
                 value = uiState.searchQuery,
                 onValueChange = onSearchQueryChange,
                 singleLine = true,
-                placeholder = { Text("Search documents...") },
+                placeholder = { Text("Search documents, notes, or folders...") },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.Search,
@@ -761,10 +861,87 @@ private fun UnlockedVaultScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            val feedbackText = uiState.errorMessage ?: uiState.statusMessage
+            Spacer(modifier = Modifier.height(10.dp))
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                item(key = "filter_all") {
+                    FilterChip(
+                        selected = uiState.selectedFolder == null,
+                        onClick = { onSelectFolder(null) },
+                        label = { Text("All (${uiState.files.size})") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    )
+                }
+
+                item(key = "filter_notes") {
+                    FilterChip(
+                        selected = uiState.selectedFolder == VaultUiState.NOTES_FILTER_TOKEN,
+                        onClick = { onSelectFolder(VaultUiState.NOTES_FILTER_TOKEN) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.EditNote,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text("Notes ($notesCount)") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    )
+                }
+
+                items(availableFolders, key = { "folder_$it" }) { folder ->
+                    FilterChip(
+                        selected = uiState.selectedFolder == folder,
+                        onClick = { onSelectFolder(folder) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Folder,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text(folder) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    )
+                }
+
+                item(key = "add_folder_chip") {
+                    AssistChip(
+                        onClick = { showCreateFolderDialog = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.CreateNewFolder,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        label = { Text("+ Folder") }
+                    )
+                }
+            }
+
+            val feedbackText = uiState.errorMessage
+                ?: uiState.statusMessage
+                ?: if (uiState.isBackingUp) "Encrypting & writing .gbox backup..." else null
             val isErrorFeedback = uiState.errorMessage != null
             if (!feedbackText.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = if (isErrorFeedback) {
@@ -802,39 +979,48 @@ private fun UnlockedVaultScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             if (filteredFiles.isEmpty()) {
+                val (emptyTitle, emptySubtitle) = when {
+                    uiState.files.isEmpty() ->
+                        "Your vault is empty" to "Tap \"+ New Note\" or \"Import Document\" to store encrypted items."
+                    uiState.searchQuery.isNotBlank() ->
+                        "No items match \"${uiState.searchQuery}\"" to "Try another keyword or clear active folder filter."
+                    uiState.selectedFolder == VaultUiState.NOTES_FILTER_TOKEN ->
+                        "No encrypted notes yet" to "Tap \"+ New Note\" to create an AES-256-GCM encrypted note."
+                    uiState.selectedFolder != null ->
+                        "No items in \"${uiState.selectedFolder}\"" to "Move an item here or create a new note in this folder."
+                    else ->
+                        "No matching items" to "Adjust your search or folder filter."
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(bottom = 72.dp),
+                        .padding(bottom = 120.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Rounded.Description,
+                            imageVector = if (uiState.selectedFolder == VaultUiState.NOTES_FILTER_TOKEN) {
+                                Icons.Rounded.EditNote
+                            } else {
+                                Icons.Rounded.Description
+                            },
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(48.dp)
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = if (uiState.files.isEmpty()) {
-                                "Your vault is empty"
-                            } else {
-                                "No documents match \"${uiState.searchQuery}\""
-                            },
+                            text = emptyTitle,
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
+                            color = MaterialTheme.colorScheme.onBackground,
+                            textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = if (uiState.files.isEmpty()) {
-                                "Tap \"Import Document\" to move a file into the AES-256-GCM vault."
-                            } else {
-                                "Try another filename or MIME type keyword."
-                            },
+                            text = emptySubtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -844,7 +1030,7 @@ private fun UnlockedVaultScreen(
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 96.dp),
+                    contentPadding = PaddingValues(bottom = 156.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(filteredFiles, key = { it.id }) { file ->
@@ -852,6 +1038,7 @@ private fun UnlockedVaultScreen(
                             file = file,
                             isBusy = uiState.activeFileId == file.id,
                             onOpenClick = { onOpenDocument(file.id) },
+                            onFolderClick = { pendingFolderTarget = file },
                             onRestoreClick = { pendingRestoreTarget = file },
                             onDeleteClick = { pendingDeleteTarget = file }
                         )
@@ -859,6 +1046,28 @@ private fun UnlockedVaultScreen(
                 }
             }
         }
+    }
+
+    if (showCreateFolderDialog) {
+        CreateFolderDialog(
+            onDismiss = { showCreateFolderDialog = false },
+            onConfirmCreate = { folderName ->
+                onCreateFolder(folderName)
+                showCreateFolderDialog = false
+            }
+        )
+    }
+
+    pendingFolderTarget?.let { target ->
+        MoveToFolderDialog(
+            document = target,
+            availableFolders = availableFolders,
+            onDismiss = { pendingFolderTarget = null },
+            onConfirmFolder = { newFolder ->
+                onUpdateItemFolder(target.id, newFolder)
+                pendingFolderTarget = null
+            }
+        )
     }
 
     pendingRestoreTarget?.let { target ->
@@ -917,7 +1126,11 @@ private fun UnlockedVaultScreen(
 
     if (showPinSecurityDialog) {
         VaultPinSecurityDialog(
+            isUnlocked = uiState.isUnlocked,
+            isDecoySession = uiState.isDecoySession,
             isPinConfigured = uiState.isPinConfigured,
+            isDecoyPinConfigured = uiState.isDecoyPinConfigured,
+            isPanicLockEnabled = uiState.isPanicLockEnabled,
             onDismiss = { showPinSecurityDialog = false },
             onSavePin = { newPin, confirmPin ->
                 onSetVaultPin(newPin, confirmPin)
@@ -926,25 +1139,318 @@ private fun UnlockedVaultScreen(
             onRemovePin = {
                 onRemoveVaultPin()
                 showPinSecurityDialog = false
+            },
+            onSaveDecoyPin = { decoyPin, confirmPin ->
+                onSetDecoyPin(decoyPin, confirmPin)
+                showPinSecurityDialog = false
+            },
+            onRemoveDecoyPin = {
+                onRemoveDecoyPin()
+                showPinSecurityDialog = false
+            },
+            onTogglePanicLock = onSetPanicLockEnabled
+        )
+    }
+
+    if (showBackupRestoreDialog) {
+        BackupRestoreDialog(
+            fileCount = uiState.files.size,
+            onDismiss = { showBackupRestoreDialog = false },
+            onExportClick = { passphrase, confirm ->
+                showBackupRestoreDialog = false
+                onRequestBackupExport(passphrase, confirm)
+            },
+            onImportClick = {
+                showBackupRestoreDialog = false
+                onRequestBackupImportPicker()
             }
+        )
+    }
+
+    if (uiState.pendingBackupImportUri != null) {
+        BackupPassphraseImportDialog(
+            isRestoring = uiState.isRestoringBackup,
+            errorMessage = uiState.errorMessage,
+            onDismiss = onCancelBackupImport,
+            onConfirm = onConfirmBackupImport
         )
     }
 }
 
 @Composable
+private fun BackupRestoreDialog(
+    fileCount: Int,
+    onDismiss: () -> Unit,
+    onExportClick: (String, String) -> Unit,
+    onImportClick: () -> Unit
+) {
+    var isExportTab by remember { mutableStateOf(true) }
+    var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    val wipeAndDismiss = {
+        passphrase = ""
+        confirmPassphrase = ""
+        localError = null
+        onDismiss()
+    }
+
+    AlertDialog(
+        onDismissRequest = wipeAndDismiss,
+        title = { Text("Encrypted Vault Backup (.gbox)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isExportTab) {
+                        Button(
+                            onClick = {
+                                isExportTab = true
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Export")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                isExportTab = false
+                                passphrase = ""
+                                confirmPassphrase = ""
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Import")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                isExportTab = true
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Export")
+                        }
+                        Button(
+                            onClick = {
+                                isExportTab = false
+                                localError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Import")
+                        }
+                    }
+                }
+
+                if (isExportTab) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = "$fileCount file${if (fileCount == 1) "" else "s"} • PBKDF2 + AES-256-GCM",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = passphrase,
+                        onValueChange = {
+                            passphrase = it
+                            localError = null
+                        },
+                        label = { Text("Backup passphrase (min 6 chars)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = confirmPassphrase,
+                        onValueChange = {
+                            confirmPassphrase = it
+                            localError = null
+                        },
+                        label = { Text("Confirm passphrase") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    localError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Select a .gbox encrypted backup file from device storage. You will enter its passphrase to decrypt and re-encrypt items under this device's Keystore key.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (isExportTab) {
+                TextButton(
+                    onClick = {
+                        when {
+                            passphrase.length < VaultViewModel.MIN_BACKUP_PASSPHRASE_LENGTH ->
+                                localError = "Passphrase must be at least ${VaultViewModel.MIN_BACKUP_PASSPHRASE_LENGTH} characters."
+                            passphrase != confirmPassphrase ->
+                                localError = "Passphrase confirmation does not match."
+                            else -> {
+                                val pass = passphrase
+                                val confirm = confirmPassphrase
+                                passphrase = ""
+                                confirmPassphrase = ""
+                                localError = null
+                                onExportClick(pass, confirm)
+                            }
+                        }
+                    }
+                ) {
+                    Text("Export .gbox", color = MaterialTheme.colorScheme.primary)
+                }
+            } else {
+                TextButton(onClick = onImportClick) {
+                    Text("Select .gbox File", color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = wipeAndDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun BackupPassphraseImportDialog(
+    isRestoring: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var passphrase by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isRestoring) {
+                passphrase = ""
+                onDismiss()
+            }
+        },
+        title = { Text("Decrypt .gbox Backup") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Enter the passphrase that protects this .gbox backup archive.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    enabled = !isRestoring,
+                    label = { Text("Backup passphrase") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (isRestoring) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Decrypting and restoring files...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isRestoring && passphrase.isNotEmpty(),
+                onClick = {
+                    val pass = passphrase
+                    passphrase = ""
+                    onConfirm(pass)
+                }
+            ) {
+                Text("Decrypt & Restore", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isRestoring,
+                onClick = {
+                    passphrase = ""
+                    onDismiss()
+                }
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
 private fun VaultPinSecurityDialog(
+    isUnlocked: Boolean,
+    isDecoySession: Boolean,
     isPinConfigured: Boolean,
+    isDecoyPinConfigured: Boolean,
+    isPanicLockEnabled: Boolean,
     onDismiss: () -> Unit,
     onSavePin: (String, String) -> Unit,
-    onRemovePin: () -> Unit
+    onRemovePin: () -> Unit,
+    onSaveDecoyPin: (String, String) -> Unit,
+    onRemoveDecoyPin: () -> Unit,
+    onTogglePanicLock: (Boolean) -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
+    var decoyPin by remember { mutableStateOf("") }
+    var confirmDecoyPin by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
 
     val clearAndDismiss = {
         newPin = ""
         confirmPin = ""
+        decoyPin = ""
+        confirmDecoyPin = ""
         localError = null
         onDismiss()
     }
@@ -952,55 +1458,197 @@ private fun VaultPinSecurityDialog(
     AlertDialog(
         onDismissRequest = clearAndDismiss,
         title = {
-            Text(if (isPinConfigured) "Manage Vault PIN" else "Set Custom Vault PIN")
+            Text(if (isPinConfigured) "Security & Vault PIN" else "Security Settings")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = if (isPinConfigured) {
-                            "PIN Active • PBKDF2 + Keystore AES-256-GCM"
-                        } else {
-                            "Optional 4–6 Digit Vault Unlock PIN"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isPinConfigured) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Face-Down Panic Lock",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Immediately lock vault when device is placed face-down",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = isPanicLockEnabled,
+                            onCheckedChange = onTogglePanicLock
+                        )
+                    }
                 }
 
-                OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { input ->
-                        newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                        localError = null
-                    },
-                    label = { Text("New PIN (4–6 digits)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (isUnlocked && !isDecoySession) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = if (isPinConfigured) {
+                                "Primary PIN Active • PBKDF2 + Keystore AES-256-GCM"
+                            } else {
+                                "Optional 4–6 Digit Primary Vault PIN"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isPinConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
 
-                OutlinedTextField(
-                    value = confirmPin,
-                    onValueChange = { input ->
-                        confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                        localError = null
-                    },
-                    label = { Text("Confirm PIN") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { input ->
+                            newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                            localError = null
+                        },
+                        label = { Text("Primary PIN (4–6 digits)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = confirmPin,
+                        onValueChange = { input ->
+                            confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                            localError = null
+                        },
+                        label = { Text("Confirm Primary PIN") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = if (isDecoyPinConfigured) {
+                                "Decoy Vault PIN Active • Opens Isolated Decoy Space"
+                            } else {
+                                "Optional 4–6 Digit Decoy Vault PIN"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isDecoyPinConfigured) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    if (!isPinConfigured) {
+                        Text(
+                            text = "Set a primary Vault PIN above before enabling a Decoy PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = decoyPin,
+                            onValueChange = { input ->
+                                decoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                localError = null
+                            },
+                            label = { Text("Decoy PIN (4–6 digits)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = confirmDecoyPin,
+                            onValueChange = { input ->
+                                confirmDecoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                localError = null
+                            },
+                            label = { Text("Confirm Decoy PIN") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    when {
+                                        decoyPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                            localError = "Decoy PIN must be 4 to 6 digits."
+                                        decoyPin != confirmDecoyPin ->
+                                            localError = "Decoy PIN entries do not match."
+                                        else -> {
+                                            val pin = decoyPin
+                                            val confirm = confirmDecoyPin
+                                            decoyPin = ""
+                                            confirmDecoyPin = ""
+                                            localError = null
+                                            onSaveDecoyPin(pin, confirm)
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(if (isDecoyPinConfigured) "Update Decoy" else "Save Decoy PIN")
+                            }
+                            if (isDecoyPinConfigured) {
+                                TextButton(
+                                    onClick = {
+                                        decoyPin = ""
+                                        confirmDecoyPin = ""
+                                        localError = null
+                                        onRemoveDecoyPin()
+                                    }
+                                ) {
+                                    Text("Remove Decoy", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Vault security settings remain locked in this session.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 localError?.let { message ->
                     Text(
@@ -1012,37 +1660,41 @@ private fun VaultPinSecurityDialog(
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    when {
-                        newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
-                            localError = "PIN must be 4 to 6 digits."
-                        newPin != confirmPin ->
-                            localError = "PIN entries do not match."
-                        else -> {
-                            val pin = newPin
-                            val confirm = confirmPin
-                            newPin = ""
-                            confirmPin = ""
-                            localError = null
-                            onSavePin(pin, confirm)
+            if (isUnlocked && !isDecoySession) {
+                TextButton(
+                    onClick = {
+                        when {
+                            newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                localError = "PIN must be 4 to 6 digits."
+                            newPin != confirmPin ->
+                                localError = "PIN entries do not match."
+                            else -> {
+                                val pin = newPin
+                                val confirm = confirmPin
+                                newPin = ""
+                                confirmPin = ""
+                                localError = null
+                                onSavePin(pin, confirm)
+                            }
                         }
                     }
+                ) {
+                    Text(
+                        text = if (isPinConfigured) "Update PIN" else "Save PIN",
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
-            ) {
-                Text(
-                    text = if (isPinConfigured) "Update PIN" else "Save PIN",
-                    color = MaterialTheme.colorScheme.primary
-                )
             }
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (isPinConfigured) {
+                if (isUnlocked && !isDecoySession && isPinConfigured) {
                     TextButton(
                         onClick = {
                             newPin = ""
                             confirmPin = ""
+                            decoyPin = ""
+                            confirmDecoyPin = ""
                             localError = null
                             onRemovePin()
                         }
@@ -1051,6 +1703,334 @@ private fun VaultPinSecurityDialog(
                     }
                 }
                 TextButton(onClick = clearAndDismiss) {
+                    Text(if (isUnlocked && !isDecoySession) "Cancel" else "Done")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun NoteEditorDialog(
+    editorState: NoteEditorState,
+    availableFolders: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (title: String, content: String, folderName: String?) -> Unit
+) {
+    var title by remember(editorState.documentId) { mutableStateOf(editorState.title) }
+    var body by remember(editorState.documentId) { mutableStateOf(editorState.body) }
+    var folderInput by remember(editorState.documentId) { mutableStateOf(editorState.folderName.orEmpty()) }
+    var localError by remember(editorState.documentId) { mutableStateOf<String?>(null) }
+
+    val wipeAndDismiss = {
+        if (!editorState.isSaving) {
+            title = ""
+            body = ""
+            folderInput = ""
+            localError = null
+            onDismiss()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = wipeAndDismiss,
+        title = {
+            Text(
+                if (editorState.documentId == null) {
+                    "New Encrypted Note"
+                } else {
+                    "Edit Encrypted Note"
+                }
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = {
+                        title = it
+                        localError = null
+                    },
+                    enabled = !editorState.isSaving,
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = folderInput,
+                    onValueChange = { folderInput = it },
+                    enabled = !editorState.isSaving,
+                    label = { Text("Folder (optional)") },
+                    placeholder = { Text("e.g., Finance, Identity, Recovery") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (folderInput.isNotEmpty() && !editorState.isSaving) {
+                            IconButton(onClick = { folderInput = "" }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear folder",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (availableFolders.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(availableFolders, key = { "note_folder_$it" }) { existingFolder ->
+                            FilterChip(
+                                selected = folderInput.trim() == existingFolder,
+                                onClick = {
+                                    folderInput = if (folderInput.trim() == existingFolder) {
+                                        ""
+                                    } else {
+                                        existingFolder
+                                    }
+                                },
+                                label = { Text(existingFolder) }
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    enabled = !editorState.isSaving,
+                    label = { Text("Encrypted Body") },
+                    minLines = 5,
+                    maxLines = 10,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                localError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !editorState.isSaving,
+                onClick = {
+                    val trimmedTitle = title.trim()
+                    if (trimmedTitle.isEmpty()) {
+                        localError = "Note title must not be empty."
+                    } else {
+                        val savedBody = body
+                        val savedFolder = folderInput.trim().takeIf { it.isNotEmpty() }
+                        title = ""
+                        body = ""
+                        folderInput = ""
+                        localError = null
+                        onSave(trimmedTitle, savedBody, savedFolder)
+                    }
+                }
+            ) {
+                Text(
+                    text = if (editorState.isSaving) "Encrypting..." else "Save Note",
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !editorState.isSaving,
+                onClick = wipeAndDismiss
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CreateFolderDialog(
+    onDismiss: () -> Unit,
+    onConfirmCreate: (String) -> Unit
+) {
+    var folderNameInput by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Create Folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Create an empty folder to organize encrypted documents and notes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = folderNameInput,
+                    onValueChange = {
+                        folderNameInput = it
+                        localError = null
+                    },
+                    label = { Text("Folder name") },
+                    placeholder = { Text("e.g., Finance, Identity, Legal") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                localError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = folderNameInput.trim()
+                    when {
+                        trimmed.isEmpty() ->
+                            localError = "Folder name must not be empty."
+                        trimmed == VaultUiState.NOTES_FILTER_TOKEN ->
+                            localError = "That folder name is reserved."
+                        else ->
+                            onConfirmCreate(trimmed)
+                    }
+                }
+            ) {
+                Text("Create", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun MoveToFolderDialog(
+    document: VaultFileEntity,
+    availableFolders: List<String>,
+    onDismiss: () -> Unit,
+    onConfirmFolder: (String?) -> Unit
+) {
+    var folderNameInput by remember(document.id) { mutableStateOf(document.folderName.orEmpty()) }
+    var localError by remember(document.id) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to Folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Assign a folder for \"${document.originalName}\"",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = folderNameInput,
+                    onValueChange = {
+                        folderNameInput = it
+                        localError = null
+                    },
+                    label = { Text("Folder name") },
+                    placeholder = { Text("Leave blank to remove from folder") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (folderNameInput.isNotEmpty()) {
+                            IconButton(onClick = { folderNameInput = "" }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear folder name",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (availableFolders.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(availableFolders, key = { "move_folder_$it" }) { existingFolder ->
+                            FilterChip(
+                                selected = folderNameInput.trim() == existingFolder,
+                                onClick = {
+                                    folderNameInput = existingFolder
+                                    localError = null
+                                },
+                                label = { Text(existingFolder) }
+                            )
+                        }
+                    }
+                }
+
+                localError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = folderNameInput.trim()
+                    if (trimmed == VaultUiState.NOTES_FILTER_TOKEN) {
+                        localError = "That folder name is reserved."
+                    } else {
+                        onConfirmFolder(trimmed.takeIf { it.isNotEmpty() })
+                    }
+                }
+            ) {
+                Text("Apply", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (!document.folderName.isNullOrBlank()) {
+                    TextButton(onClick = { onConfirmFolder(null) }) {
+                        Text("Unfile", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
                     Text("Cancel")
                 }
             }
@@ -1063,6 +2043,7 @@ private fun VaultDocumentCard(
     file: VaultFileEntity,
     isBusy: Boolean,
     onOpenClick: () -> Unit,
+    onFolderClick: () -> Unit,
     onRestoreClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -1072,92 +2053,154 @@ private fun VaultDocumentCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Description,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            Spacer(modifier = Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = file.originalName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
+                    Icon(
+                        imageVector = if (file.isNote) Icons.Rounded.EditNote else Icons.Rounded.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = file.originalName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = if (file.isNote) "NOTE" else shortMimeLabel(file.mimeType),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (!file.folderName.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = file.folderName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                         Text(
-                            text = shortMimeLabel(file.mimeType),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            text = formatReadableSize(file.fileSizeBytes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Text(
-                        text = formatReadableSize(file.fileSizeBytes),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
 
-            if (isBusy) {
-                CircularProgressIndicator(
-                    modifier = Modifier
-                        .padding(horizontal = 10.dp)
-                        .size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            } else {
-                IconButton(onClick = onOpenClick) {
-                    Icon(
-                        imageVector = Icons.Rounded.Visibility,
-                        contentDescription = "View ${file.originalName} in-app",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-                IconButton(onClick = onRestoreClick) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = "Restore ${file.originalName} to device",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
+            Spacer(modifier = Modifier.height(8.dp))
 
-            IconButton(onClick = onDeleteClick) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Delete ${file.originalName}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onFolderClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DriveFileMove,
+                        contentDescription = "Move ${file.originalName} to folder",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp)
+                            .size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    IconButton(
+                        onClick = onOpenClick,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = "View ${file.originalName} in-app",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onRestoreClick,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "Restore ${file.originalName} to device",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onDeleteClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Delete ${file.originalName}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
         }
     }

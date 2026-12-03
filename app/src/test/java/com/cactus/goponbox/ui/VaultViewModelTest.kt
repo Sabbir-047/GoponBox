@@ -60,6 +60,7 @@ class VaultViewModelTest {
     private lateinit var vaultBlobsDir: File
     private lateinit var tempDecryptedDir: File
     private lateinit var viewerEphemeralDir: File
+    private lateinit var cryptoEngine: CryptoEngine
     private var fakeNowMs: Long = 2_000_000L
 
     private fun generateTestKey(): SecretKey {
@@ -90,7 +91,7 @@ class VaultViewModelTest {
 
         val testKey = generateTestKey()
         val keystoreManager = KeystoreManager(testKeyProvider = { testKey })
-        val cryptoEngine = CryptoEngine(keystoreManager)
+        cryptoEngine = CryptoEngine(keystoreManager)
         repository = VaultRepository(
             context = context,
             vaultDao = database.vaultDao(),
@@ -465,6 +466,175 @@ class VaultViewModelTest {
         assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.UnsupportedContent)
         assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
         assertNull(viewModel.uiState.value.pendingViewUri)
+    }
+
+    @Test
+    fun encryptedNotesFoldersLiveSearchAndLockReset() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        // 1. Create an encrypted private note inside folder "Recovery".
+        viewModel.openNewNoteEditor()
+        assertNotNull(viewModel.uiState.value.noteEditorState)
+        assertNull(viewModel.uiState.value.noteEditorState?.documentId)
+
+        viewModel.saveNote(
+            title = "Recovery Keys",
+            content = "primary-key-01\nগোপনবক্স",
+            folderName = "Recovery"
+        )
+        assertNull(viewModel.uiState.value.noteEditorState)
+        val noteEntity = viewModel.uiState.value.files.single()
+        assertTrue(noteEntity.isNote)
+        assertEquals("Recovery", noteEntity.folderName)
+        assertEquals(listOf("Recovery"), viewModel.uiState.value.availableFolders)
+
+        // 2. Import a PDF and move it into "Finance".
+        viewModel.importDocument(registerSafDocument("TaxReceipt.pdf", "application/pdf", "%PDF-1.4\nReceipt".toByteArray()))
+        val pdfEntity = viewModel.uiState.value.files.first { it.originalName == "TaxReceipt.pdf" }
+        viewModel.updateItemFolder(pdfEntity.id, "Finance")
+        assertEquals(listOf("Finance", "Recovery"), viewModel.uiState.value.availableFolders)
+
+        // 3. Open the note in zero-leak TextContent reader, then edit and re-encrypt via openEditNoteEditor.
+        viewModel.requestOpenDocument(noteEntity.id)
+        val initialViewer = viewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+        assertTrue(initialViewer.document.isNote)
+        assertEquals("primary-key-01\nগোপনবক্স", initialViewer.text)
+
+        viewModel.openEditNoteEditor(noteEntity.id)
+        val editingState = viewModel.uiState.value.noteEditorState
+        assertNotNull(editingState)
+        assertEquals(noteEntity.id, editingState?.documentId)
+        assertEquals("Recovery Keys", editingState?.title)
+        assertEquals("primary-key-01\nগোপনবক্স", editingState?.body)
+
+        viewModel.saveNote(
+            title = "Recovery Keys Updated",
+            content = "rotated-key-02",
+            folderName = "Security"
+        )
+        assertNull(viewModel.uiState.value.noteEditorState)
+        val refreshedViewer = viewModel.uiState.value.activeViewerContent as VaultViewerContent.TextContent
+        assertEquals("Recovery Keys Updated", refreshedViewer.document.originalName)
+        assertEquals("Security", refreshedViewer.document.folderName)
+        assertEquals("rotated-key-02", refreshedViewer.text)
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        viewModel.closeDocumentViewer()
+
+        // 4. Verify folder filters ("All", "Notes", "Finance", "Security") + live search query.
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        assertEquals(listOf("Recovery Keys Updated"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter("Finance")
+        assertEquals(listOf("TaxReceipt.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(null)
+        viewModel.updateSearchQuery("tax")
+        assertEquals(listOf("TaxReceipt.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        // 5. lockVault() must reset searchQuery, selectedFolder, and any open noteEditorState.
+        viewModel.openNewNoteEditor(defaultFolder = "Finance")
+        assertNotNull(viewModel.uiState.value.noteEditorState)
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertEquals("", viewModel.uiState.value.searchQuery)
+        assertNull(viewModel.uiState.value.selectedFolder)
+        assertNull(viewModel.uiState.value.noteEditorState)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+    }
+
+    @Test
+    fun createEmptyFolderDoesNotTouchExistingFilesAndUnlockRecoversOrphanedBlobs() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.importDocument(registerSafDocument("First.pdf", "application/pdf", "%PDF-1.4\nOne".toByteArray()))
+        viewModel.importDocument(registerSafDocument("Second.txt", "text/plain", "Two".toByteArray()))
+
+        assertTrue(viewModel.uiState.value.files.all { it.folderName == null })
+
+        // Creating an empty folder adds folder chip while leaving all existing files unfiled.
+        viewModel.createFolder("Legal")
+        assertEquals(listOf("Legal"), viewModel.uiState.value.availableFolders)
+        assertTrue(
+            "Creating empty folder must never modify folderName on existing files",
+            viewModel.uiState.value.files.all { it.folderName == null }
+        )
+        viewModel.selectFolderFilter("Legal")
+        assertEquals("Legal", viewModel.uiState.value.selectedFolder)
+        assertTrue(viewModel.uiState.value.filteredFiles.isEmpty())
+
+        // Write an orphaned encrypted PDF blob on disk and lock/re-unlock to trigger recovery.
+        viewModel.lockVault()
+        vaultBlobsDir.mkdirs()
+        val orphanPdf = "%PDF-1.6\nRecovered Orphan".toByteArray(Charsets.UTF_8)
+        File(vaultBlobsDir, "ab12cd34-lost.dat").outputStream().use { out ->
+            cryptoEngine.encryptStream(ByteArrayInputStream(orphanPdf), out)
+        }
+
+        viewModel.onAuthenticationSucceeded()
+        assertEquals(3, viewModel.uiState.value.files.size)
+        val recovered = viewModel.uiState.value.files.first { it.encryptedFileName == "ab12cd34-lost.dat" }
+        assertEquals("Recovered_ab12cd34.pdf", recovered.originalName)
+        assertEquals("application/pdf", recovered.mimeType)
+        assertEquals("Recovered 1 previous vault file", viewModel.uiState.value.statusMessage)
+    }
+
+    @Test
+    fun decoyPinUnlocksIsolatedSessionBlocksPinMutationsAndPersistsPanicToggle() = runTest(testDispatcher) {
+        assertTrue(viewModel.uiState.value.isPanicLockEnabled)
+
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1122", "1122")
+        viewModel.setDecoyPin("8899", "8899")
+        assertTrue(viewModel.uiState.value.isDecoyPinConfigured)
+        viewModel.saveNote(title = "Primary Secret", content = "real-secret-body", folderName = "Private")
+        assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
+
+        // Persist panic toggle false and verify fresh ViewModel picks it up.
+        viewModel.setPanicLockEnabled(false)
+        assertFalse(viewModel.uiState.value.isPanicLockEnabled)
+        assertFalse(repository.isPanicLockEnabled())
+        val secondaryStore = ViewModelStore()
+        try {
+            val reloadedVm = ViewModelProvider(
+                secondaryStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher
+                )
+            )[VaultViewModel::class.java]
+            assertFalse(reloadedVm.uiState.value.isPanicLockEnabled)
+        } finally {
+            secondaryStore.clear()
+        }
+        viewModel.setPanicLockEnabled(true)
+
+        // Lock and unlock with Decoy PIN -> enters isolated decoy session.
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        viewModel.unlockWithPin("8899")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue(viewModel.uiState.value.files.isEmpty())
+        assertTrue(viewModel.uiState.value.availableFolders.isEmpty())
+
+        // PIN/Decoy setup/removal mutations are blocked while unlocked in decoy mode.
+        viewModel.setDecoyPin("5566", "5566")
+        assertNotNull(viewModel.uiState.value.errorMessage)
+        viewModel.removeVaultPin()
+        assertTrue(pinSecurityManager.isPinConfigured())
+
+        // Notes created in decoy mode appear only in decoy mode and disappear on lock/primary unlock.
+        viewModel.saveNote(title = "Decoy Shopping", content = "bananas", folderName = "Groceries")
+        assertEquals(listOf("Decoy Shopping"), viewModel.uiState.value.files.map { it.originalName })
+
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isDecoySession)
+
+        viewModel.unlockWithPin("1122")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
+        assertEquals(listOf("Private"), viewModel.uiState.value.availableFolders)
     }
 
     class TestDocumentProvider : ContentProvider() {
