@@ -16,6 +16,7 @@ import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -55,6 +56,7 @@ class VaultViewModelTest {
     private lateinit var database: VaultDatabase
     private lateinit var repository: VaultRepository
     private lateinit var pinSecurityManager: PinSecurityManager
+    private lateinit var launcherDisguiseManager: LauncherDisguiseManager
     private lateinit var viewModelStore: ViewModelStore
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
@@ -101,12 +103,17 @@ class VaultViewModelTest {
         )
 
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         fakeNowMs = 2_000_000L
         pinSecurityManager = PinSecurityManager(
             context = context,
             keystoreManager = keystoreManager,
             clockMs = { fakeNowMs }
         )
+        launcherDisguiseManager = LauncherDisguiseManager(context)
 
         viewModelStore = ViewModelStore()
         viewModel = ViewModelProvider(
@@ -115,7 +122,8 @@ class VaultViewModelTest {
                 repository = repository,
                 biometricAuthManager = BiometricAuthManager(),
                 pinSecurityManager = pinSecurityManager,
-                ioDispatcher = testDispatcher
+                ioDispatcher = testDispatcher,
+                launcherDisguiseManager = launcherDisguiseManager
             )
         )[VaultViewModel::class.java]
     }
@@ -138,6 +146,13 @@ class VaultViewModelTest {
             viewerEphemeralDir.deleteRecursively()
         }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        if (::launcherDisguiseManager.isInitialized) {
+            launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
+        }
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         TestDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -635,6 +650,97 @@ class VaultViewModelTest {
         assertFalse(viewModel.uiState.value.isDecoySession)
         assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
         assertEquals(listOf("Private"), viewModel.uiState.value.availableFolders)
+    }
+
+    @Test
+    fun screenProtectionAndCalculatorDisguiseEnforceAuthDecoyAndCooldownBoundaries() {
+        assertTrue(viewModel.uiState.value.isScreenProtectionEnabled)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Locked: toggling screen protection or calculator disguise is ignored cleanly.
+        viewModel.setScreenProtectionEnabled(false)
+        assertTrue(viewModel.uiState.value.isScreenProtectionEnabled)
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Unlocked without PIN: Calculator disguise rejects activation; screen protection works.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setScreenProtectionEnabled(false)
+        assertFalse(viewModel.uiState.value.isScreenProtectionEnabled)
+
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+
+        // Configure Primary & Decoy PIN, then enable Calculator disguise.
+        viewModel.setVaultPin("2468", "2468")
+        viewModel.setDecoyPin("1357", "1357")
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertTrue(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Persists cleanly into a freshly initialized ViewModel.
+        val secondaryStore = ViewModelStore()
+        try {
+            val reloadedVm = ViewModelProvider(
+                secondaryStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher,
+                    launcherDisguiseManager = launcherDisguiseManager
+                )
+            )[VaultViewModel::class.java]
+            assertFalse(reloadedVm.uiState.value.isScreenProtectionEnabled)
+            assertTrue(reloadedVm.uiState.value.isCalculatorDisguiseEnabled)
+        } finally {
+            secondaryStore.clear()
+        }
+
+        // Wrong PIN submissions during disguise respect cooldown without surfacing vault error UI.
+        viewModel.lockVault()
+        repeat(5) { attempt ->
+            var callbackUnlocked: Boolean? = null
+            viewModel.submitPin("999$attempt") { unlocked ->
+                callbackUnlocked = unlocked
+            }
+            assertEquals(false, callbackUnlocked)
+            assertFalse(viewModel.uiState.value.isUnlocked)
+            assertNull("Calculator disguise must not expose lock errors", viewModel.uiState.value.errorMessage)
+        }
+        assertTrue(viewModel.uiState.value.pinCooldownRemainingSeconds > 0)
+
+        // Even valid PIN is blocked silently during active cooldown.
+        var blockedResult: Boolean? = null
+        viewModel.submitPin("2468") { unlocked -> blockedResult = unlocked }
+        assertEquals(false, blockedResult)
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // After cooldown elapses, Primary and Decoy PINs unlock via submitPin.
+        fakeNowMs += 31_000L
+        var decoyUnlocked: Boolean? = null
+        viewModel.submitPin("1357") { unlocked -> decoyUnlocked = unlocked }
+        assertEquals(true, decoyUnlocked)
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+
+        // Decoy session must NOT alter Screen Protection or Calculator Disguise.
+        viewModel.setScreenProtectionEnabled(true)
+        assertFalse(viewModel.uiState.value.isScreenProtectionEnabled)
+        viewModel.setCalculatorDisguiseEnabled(false)
+        assertTrue(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Unlock Primary -> removing Primary PIN disables Calculator Disguise automatically.
+        viewModel.lockVault()
+        var primaryUnlocked: Boolean? = null
+        viewModel.submitPin("2468") { unlocked -> primaryUnlocked = unlocked }
+        assertEquals(true, primaryUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+
+        viewModel.removeVaultPin()
+        assertFalse(viewModel.uiState.value.isPinConfigured)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+        assertFalse(launcherDisguiseManager.isCalculatorDisguiseEnabled())
     }
 
     class TestDocumentProvider : ContentProvider() {

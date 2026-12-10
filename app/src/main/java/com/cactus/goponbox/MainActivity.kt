@@ -29,6 +29,7 @@ import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.FaceDownPanicEvaluator
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.GoponBoxTheme
 import com.cactus.goponbox.ui.VaultRootScreen
@@ -93,10 +94,15 @@ class MainActivity : FragmentActivity() {
         PinSecurityManager(applicationContext)
     }
 
+    private val launcherDisguiseManager: LauncherDisguiseManager by lazy {
+        LauncherDisguiseManager(applicationContext)
+    }
+
     internal val viewModel: VaultViewModel by viewModels {
         viewModelFactoryOverride ?: VaultViewModel.provideFactory(
             repository = vaultRepository,
-            pinSecurityManager = pinSecurityManager
+            pinSecurityManager = pinSecurityManager,
+            launcherDisguiseManager = launcherDisguiseManager
         )
     }
 
@@ -135,11 +141,8 @@ class MainActivity : FragmentActivity() {
             pendingMediaDeleteFileName = savedInstanceState.getString(KEY_PENDING_MEDIA_DELETE_NAME)
         }
 
-        // Harden SurfaceFlinger window buffer against screenshots and recents previews.
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE
-        )
+        // Apply initial FLAG_SECURE state and sync reactively across UI state updates.
+        syncScreenProtectionFlag(viewModel.uiState.value.isScreenProtectionEnabled)
         enableEdgeToEdge()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -148,6 +151,7 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             viewModel.uiState.collect { state ->
                 syncPanicSensorRegistration(state)
+                syncScreenProtectionFlag(state.isScreenProtectionEnabled)
             }
         }
 
@@ -219,11 +223,16 @@ class MainActivity : FragmentActivity() {
                     onPinBackspace = viewModel::onPinBackspace,
                     onPinClear = viewModel::clearEnteredPin,
                     onPinSubmit = viewModel::submitEnteredPin,
+                    onSubmitCalculatorPin = { pin, onResult ->
+                        viewModel.submitPin(pin, onResult)
+                    },
                     onSetVaultPin = viewModel::setVaultPin,
                     onRemoveVaultPin = viewModel::removeVaultPin,
                     onSetDecoyPin = viewModel::setDecoyPin,
                     onRemoveDecoyPin = viewModel::removeDecoyPin,
                     onSetPanicLockEnabled = viewModel::setPanicLockEnabled,
+                    onSetScreenProtectionEnabled = viewModel::setScreenProtectionEnabled,
+                    onSetCalculatorDisguiseEnabled = viewModel::setCalculatorDisguiseEnabled,
                     onConsumePinSettingsRequest = viewModel::consumeOpenPinSettingsRequest,
                     onRequestBackupExport = viewModel::requestBackupExport,
                     onRequestBackupImportPicker = viewModel::requestBackupImportPicker,
@@ -432,6 +441,14 @@ class MainActivity : FragmentActivity() {
                 }
                 else -> viewModel.lockVault()
             }
+        }
+    }
+
+    internal fun syncScreenProtectionFlag(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 

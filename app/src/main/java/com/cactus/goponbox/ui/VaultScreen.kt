@@ -1,5 +1,6 @@
 package com.cactus.goponbox.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -88,8 +91,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultFileEntity
+import com.cactus.goponbox.security.CalculatorEngine
 import com.cactus.goponbox.security.PinSecurityManager
 import java.util.Locale
 
@@ -104,6 +109,7 @@ private val Emerald500 = Color(0xFF10B981)
 private val Emerald950 = Color(0xFF052E16)
 private val Rose400 = Color(0xFFFB7185)
 private val Rose950 = Color(0xFF4C0519)
+private val Amber400 = Color(0xFFF59E0B)
 
 private val GoponBoxDarkScheme = darkColorScheme(
     primary = Emerald400,
@@ -172,11 +178,14 @@ fun VaultRootScreen(
     onPinBackspace: () -> Unit = {},
     onPinClear: () -> Unit = {},
     onPinSubmit: () -> Unit = {},
+    onSubmitCalculatorPin: (String, (Boolean) -> Unit) -> Unit = { _, onResult -> onResult(false) },
     onSetVaultPin: (String, String) -> Unit = { _, _ -> },
     onRemoveVaultPin: () -> Unit = {},
     onSetDecoyPin: (String, String) -> Unit = { _, _ -> },
     onRemoveDecoyPin: () -> Unit = {},
     onSetPanicLockEnabled: (Boolean) -> Unit = {},
+    onSetScreenProtectionEnabled: (Boolean) -> Unit = {},
+    onSetCalculatorDisguiseEnabled: (Boolean) -> Unit = {},
     onConsumePinSettingsRequest: () -> Unit = {},
     onRequestBackupExport: (String, String) -> Unit = { _, _ -> },
     onRequestBackupImportPicker: () -> Unit = {},
@@ -204,16 +213,23 @@ fun VaultRootScreen(
         color = MaterialTheme.colorScheme.background
     ) {
         if (!uiState.isUnlocked) {
-            LockedGateScreen(
-                uiState = uiState,
-                onUnlockClick = onUnlockClick,
-                onSetPinFromLockClick = onSetPinFromLockClick,
-                onTogglePinEntry = onTogglePinEntry,
-                onPinDigit = onPinDigit,
-                onPinBackspace = onPinBackspace,
-                onPinClear = onPinClear,
-                onPinSubmit = onPinSubmit
-            )
+            if (uiState.isCalculatorDisguiseEnabled) {
+                CalculatorLockScreen(
+                    isVerifyingPin = uiState.isVerifyingPin,
+                    onSubmitPinCandidate = onSubmitCalculatorPin
+                )
+            } else {
+                LockedGateScreen(
+                    uiState = uiState,
+                    onUnlockClick = onUnlockClick,
+                    onSetPinFromLockClick = onSetPinFromLockClick,
+                    onTogglePinEntry = onTogglePinEntry,
+                    onPinDigit = onPinDigit,
+                    onPinBackspace = onPinBackspace,
+                    onPinClear = onPinClear,
+                    onPinSubmit = onPinSubmit
+                )
+            }
         } else {
             val viewerContent = uiState.activeViewerContent
             if (viewerContent != null) {
@@ -242,6 +258,8 @@ fun VaultRootScreen(
                     onSetDecoyPin = onSetDecoyPin,
                     onRemoveDecoyPin = onRemoveDecoyPin,
                     onSetPanicLockEnabled = onSetPanicLockEnabled,
+                    onSetScreenProtectionEnabled = onSetScreenProtectionEnabled,
+                    onSetCalculatorDisguiseEnabled = onSetCalculatorDisguiseEnabled,
                     onConsumePinSettingsRequest = onConsumePinSettingsRequest,
                     onRequestBackupExport = onRequestBackupExport,
                     onRequestBackupImportPicker = onRequestBackupImportPicker,
@@ -677,6 +695,8 @@ private fun UnlockedVaultScreen(
     onSetDecoyPin: (String, String) -> Unit,
     onRemoveDecoyPin: () -> Unit,
     onSetPanicLockEnabled: (Boolean) -> Unit,
+    onSetScreenProtectionEnabled: (Boolean) -> Unit,
+    onSetCalculatorDisguiseEnabled: (Boolean) -> Unit,
     onConsumePinSettingsRequest: () -> Unit,
     onRequestBackupExport: (String, String) -> Unit,
     onRequestBackupImportPicker: () -> Unit,
@@ -704,71 +724,114 @@ private fun UnlockedVaultScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        GoponBoxEmblem(
-                            badgeSize = 36.dp,
-                            emblemSize = 26.dp,
-                            shape = RoundedCornerShape(10.dp),
-                            contentDescription = "GoponBox Emblem"
-                        )
-                        Column {
-                            Text(
-                                text = "গোপনবক্স",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                TopAppBar(
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            GoponBoxEmblem(
+                                badgeSize = 36.dp,
+                                emblemSize = 26.dp,
+                                shape = RoundedCornerShape(10.dp),
+                                contentDescription = "GoponBox Emblem"
                             )
-                            Text(
-                                text = "${uiState.files.size} encrypted item${if (uiState.files.size == 1) "" else "s"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            Column {
+                                Text(
+                                    text = "গোপনবক্স",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${uiState.files.size} encrypted item${if (uiState.files.size == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = { showBackupRestoreDialog = true },
+                            enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Archive,
+                                contentDescription = "Backup & Restore (.gbox)",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = { showBackupRestoreDialog = true },
-                        enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Archive,
-                            contentDescription = "Backup & Restore (.gbox)",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = { showPinSecurityDialog = true }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = if (uiState.isPinConfigured) {
-                                "Manage Vault PIN"
-                            } else {
-                                "Set Vault PIN"
-                            },
-                            tint = if (uiState.isPinConfigured) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                    IconButton(onClick = onLockClick) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = "Lock Vault",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
+                        IconButton(onClick = { showPinSecurityDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = if (uiState.isPinConfigured) {
+                                    "Manage Vault PIN"
+                                } else {
+                                    "Set Vault PIN"
+                                },
+                                tint = if (uiState.isPinConfigured) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        IconButton(onClick = onLockClick) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Lock Vault",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        titleContentColor = MaterialTheme.colorScheme.onBackground
+                    )
                 )
-            )
+
+                if (!uiState.isScreenProtectionEnabled && !uiState.isDecoySession) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Amber400.copy(alpha = 0.16f),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = Amber400.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VisibilityOff,
+                                    contentDescription = null,
+                                    tint = Amber400,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Screen Protection Off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Amber400
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         },
         floatingActionButton = {
             val actionsEnabled = !uiState.isImporting && !uiState.isRestoring && !uiState.isBackingUp && !uiState.isRestoringBackup
@@ -1131,6 +1194,8 @@ private fun UnlockedVaultScreen(
             isPinConfigured = uiState.isPinConfigured,
             isDecoyPinConfigured = uiState.isDecoyPinConfigured,
             isPanicLockEnabled = uiState.isPanicLockEnabled,
+            isScreenProtectionEnabled = uiState.isScreenProtectionEnabled,
+            isCalculatorDisguiseEnabled = uiState.isCalculatorDisguiseEnabled,
             onDismiss = { showPinSecurityDialog = false },
             onSavePin = { newPin, confirmPin ->
                 onSetVaultPin(newPin, confirmPin)
@@ -1148,7 +1213,9 @@ private fun UnlockedVaultScreen(
                 onRemoveDecoyPin()
                 showPinSecurityDialog = false
             },
-            onTogglePanicLock = onSetPanicLockEnabled
+            onTogglePanicLock = onSetPanicLockEnabled,
+            onToggleScreenProtection = onSetScreenProtectionEnabled,
+            onToggleCalculatorDisguise = onSetCalculatorDisguiseEnabled
         )
     }
 
@@ -1433,12 +1500,16 @@ private fun VaultPinSecurityDialog(
     isPinConfigured: Boolean,
     isDecoyPinConfigured: Boolean,
     isPanicLockEnabled: Boolean,
+    isScreenProtectionEnabled: Boolean,
+    isCalculatorDisguiseEnabled: Boolean,
     onDismiss: () -> Unit,
     onSavePin: (String, String) -> Unit,
     onRemovePin: () -> Unit,
     onSaveDecoyPin: (String, String) -> Unit,
     onRemoveDecoyPin: () -> Unit,
-    onTogglePanicLock: (Boolean) -> Unit
+    onTogglePanicLock: (Boolean) -> Unit,
+    onToggleScreenProtection: (Boolean) -> Unit,
+    onToggleCalculatorDisguise: (Boolean) -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
@@ -1501,6 +1572,77 @@ private fun VaultPinSecurityDialog(
                 }
 
                 if (isUnlocked && !isDecoySession) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Screen Protection (FLAG_SECURE)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Block screenshots & recents previews unless presenting",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = isScreenProtectionEnabled,
+                                onCheckedChange = onToggleScreenProtection
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Calculator Disguise",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (isPinConfigured) {
+                                        "Camouflage launcher icon & lock screen as a working Calculator"
+                                    } else {
+                                        "Configure a Primary PIN below to enable Calculator Disguise"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = isCalculatorDisguiseEnabled,
+                                enabled = isPinConfigured,
+                                onCheckedChange = onToggleCalculatorDisguise
+                            )
+                        }
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant
@@ -2219,4 +2361,227 @@ internal fun formatReadableSize(bytes: Long): String {
     if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
     val gb = mb / 1024.0
     return String.format(Locale.US, "%.2f GB", gb)
+}
+
+@Composable
+internal fun CalculatorLockScreen(
+    isVerifyingPin: Boolean,
+    onSubmitPinCandidate: (String, (Boolean) -> Unit) -> Unit
+) {
+    val engine = remember { CalculatorEngine() }
+    var calcState by remember { mutableStateOf(engine.state) }
+
+    val handleDigit: (Char) -> Unit = { digit ->
+        if (!isVerifyingPin) {
+            engine.pressDigit(digit)
+            calcState = engine.state
+        }
+    }
+    val handleOperator: (Char) -> Unit = { op ->
+        if (!isVerifyingPin) {
+            engine.pressOperator(op)
+            calcState = engine.state
+        }
+    }
+    val handleDecimal: () -> Unit = {
+        if (!isVerifyingPin) {
+            engine.pressDecimal()
+            calcState = engine.state
+        }
+    }
+    val handleBackspace: () -> Unit = {
+        if (!isVerifyingPin) {
+            engine.pressBackspace()
+            calcState = engine.state
+        }
+    }
+    val handleClear: () -> Unit = {
+        if (!isVerifyingPin) {
+            engine.clear()
+            calcState = engine.state
+        }
+    }
+    val handleEquals: () -> Unit = {
+        if (!isVerifyingPin) {
+            val pinCandidate = engine.currentPinCandidate()
+            if (pinCandidate != null &&
+                pinCandidate.length in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH
+            ) {
+                onSubmitPinCandidate(pinCandidate) { unlocked ->
+                    if (unlocked) {
+                        engine.clear()
+                    } else {
+                        engine.evaluate()
+                    }
+                    calcState = engine.state
+                }
+            } else {
+                engine.evaluate()
+                calcState = engine.state
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0F172A))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Calculator",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
+                color = Slate400
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Slate900,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    Text(
+                        text = calcState.display,
+                        fontSize = if (calcState.display.length > 12) 32.sp else 44.sp,
+                        fontWeight = FontWeight.Light,
+                        color = Slate100,
+                        textAlign = TextAlign.End,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CalculatorKeyButton(
+                    label = "C",
+                    containerColor = Slate700,
+                    contentColor = Amber400,
+                    modifier = Modifier.weight(2f),
+                    onClick = handleClear
+                )
+                CalculatorKeyButton(
+                    label = "⌫",
+                    containerColor = Slate700,
+                    contentColor = Slate100,
+                    modifier = Modifier.weight(1f),
+                    onClick = handleBackspace
+                )
+                CalculatorKeyButton(
+                    label = "÷",
+                    containerColor = Color(0xFF1E3A5F),
+                    contentColor = Color(0xFF93C5FD),
+                    modifier = Modifier.weight(1f),
+                    onClick = { handleOperator('÷') }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CalculatorKeyButton("7", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('7') }
+                CalculatorKeyButton("8", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('8') }
+                CalculatorKeyButton("9", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('9') }
+                CalculatorKeyButton(
+                    label = "×",
+                    containerColor = Color(0xFF1E3A5F),
+                    contentColor = Color(0xFF93C5FD),
+                    modifier = Modifier.weight(1f),
+                    onClick = { handleOperator('×') }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CalculatorKeyButton("4", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('4') }
+                CalculatorKeyButton("5", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('5') }
+                CalculatorKeyButton("6", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('6') }
+                CalculatorKeyButton(
+                    label = "-",
+                    containerColor = Color(0xFF1E3A5F),
+                    contentColor = Color(0xFF93C5FD),
+                    modifier = Modifier.weight(1f),
+                    onClick = { handleOperator('-') }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CalculatorKeyButton("1", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('1') }
+                CalculatorKeyButton("2", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('2') }
+                CalculatorKeyButton("3", Slate800, Slate100, Modifier.weight(1f)) { handleDigit('3') }
+                CalculatorKeyButton(
+                    label = "+",
+                    containerColor = Color(0xFF1E3A5F),
+                    contentColor = Color(0xFF93C5FD),
+                    modifier = Modifier.weight(1f),
+                    onClick = { handleOperator('+') }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CalculatorKeyButton("0", Slate800, Slate100, Modifier.weight(2f)) { handleDigit('0') }
+                CalculatorKeyButton(".", Slate800, Slate100, Modifier.weight(1f), onClick = handleDecimal)
+                CalculatorKeyButton(
+                    label = "=",
+                    containerColor = Amber400,
+                    contentColor = Color(0xFF0F172A),
+                    modifier = Modifier.weight(1f),
+                    onClick = handleEquals
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalculatorKeyButton(
+    label: String,
+    containerColor: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        shape = RoundedCornerShape(18.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = containerColor,
+            contentColor = contentColor
+        ),
+        contentPadding = PaddingValues(0.dp),
+        modifier = modifier.height(64.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
 }

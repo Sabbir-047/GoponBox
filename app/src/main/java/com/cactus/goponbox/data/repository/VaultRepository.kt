@@ -113,6 +113,19 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Returns whether Screen Protection (`FLAG_SECURE`) is enabled (`true` by default).
+     */
+    fun isScreenProtectionEnabled(): Boolean =
+        securityPrefs.getBoolean(KEY_SCREEN_PROTECTION_ENABLED, true)
+
+    /**
+     * Persists the user's live Screen Protection (`FLAG_SECURE`) preference cleanly.
+     */
+    fun setScreenProtectionEnabled(enabled: Boolean) {
+        securityPrefs.edit().putBoolean(KEY_SCREEN_PROTECTION_ENABLED, enabled).commit()
+    }
+
+    /**
      * Observes encrypted vault items ordered newest-first, strictly scoped by [isDecoy].
      */
     fun observeVaultFiles(isDecoy: Boolean = false): Flow<List<VaultFileEntity>> =
@@ -1055,6 +1068,7 @@ class VaultRepository internal constructor(
         const val NOTES_FILTER_TOKEN = "__NOTES__"
         private const val SECURITY_PREFS_NAME = "goponbox_security_prefs"
         private const val KEY_PANIC_LOCK_ENABLED = "panic_lock_enabled"
+        private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         private const val MAX_NOTE_TITLE_LENGTH = 120
         private const val MAX_FOLDER_NAME_LENGTH = 48
         private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024

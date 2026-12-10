@@ -3,6 +3,7 @@ package com.cactus.goponbox.e2e
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -32,6 +33,7 @@ import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.VaultBackupManager
 import com.cactus.goponbox.ui.VaultUiState
@@ -125,6 +127,10 @@ class VaultEndToEndTest {
         )
 
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         fakeNowMs = 3_000_000L
         pinSecurityManager = PinSecurityManager(
             context = context,
@@ -162,6 +168,10 @@ class VaultEndToEndTest {
             viewerEphemeralDir.deleteRecursively()
         }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         E2eDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -1141,6 +1151,116 @@ class VaultEndToEndTest {
             controller2.pause().stop().destroy()
         } finally {
             decoyBackupFile.delete()
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun screenProtectionFlagAndCalculatorDisguiseEndToEnd() = runTest(testDispatcher) {
+        val launcherDisguiseManager = LauncherDisguiseManager(context)
+        val pm = context.packageManager
+        val mainComponent = ComponentName(context, MainActivity::class.java)
+        val vaultAlias = ComponentName(context, "${context.packageName}${LauncherDisguiseManager.VAULT_LAUNCHER_ALIAS}")
+        val calcAlias = ComponentName(context, "${context.packageName}${LauncherDisguiseManager.CALCULATOR_LAUNCHER_ALIAS}")
+
+        assertNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator))
+        assertNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator_round))
+        assertTrue(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator) is AdaptiveIconDrawable)
+
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher,
+            launcherDisguiseManager = launcherDisguiseManager
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            // 1. FLAG_SECURE is active initially on startup.
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 2. Locked mutations cannot disable FLAG_SECURE.
+            activityViewModel.setScreenProtectionEnabled(false)
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 3. Unlock Primary -> disable FLAG_SECURE live, then re-enable it live.
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.setScreenProtectionEnabled(false)
+            assertFalse(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            activityViewModel.setScreenProtectionEnabled(true)
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 4. Configure Primary & Decoy PINs, then activate Calculator Disguise.
+            activityViewModel.setVaultPin("2468", "2468")
+            activityViewModel.setDecoyPin("1357", "1357")
+            activityViewModel.setCalculatorDisguiseEnabled(true)
+
+            assertTrue(activityViewModel.uiState.value.isCalculatorDisguiseEnabled)
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(calcAlias))
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(vaultAlias))
+            assertNotEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(mainComponent))
+
+            // 5. Lock vault & restart MainActivity -> Calculator disguise stays active.
+            activityViewModel.lockVault()
+            controller.pause().stop().destroy()
+
+            val controller2 = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity2 = controller2.get()
+            val vm2 = activity2.viewModel
+            assertTrue(vm2.uiState.value.isCalculatorDisguiseEnabled)
+            assertFalse(vm2.uiState.value.isUnlocked)
+            assertNotEquals(0, activity2.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // Invalid digit sequence returns false cleanly without leaking vault lock errors.
+            var wrongUnlocked: Boolean? = null
+            vm2.submitPin("9999") { wrongUnlocked = it }
+            assertEquals(false, wrongUnlocked)
+            assertFalse(vm2.uiState.value.isUnlocked)
+            assertNull(vm2.uiState.value.errorMessage)
+
+            // Decoy PIN unlocks into Decoy session; Decoy session cannot disable FLAG_SECURE or disguise.
+            var decoyUnlocked: Boolean? = null
+            vm2.submitPin("1357") { decoyUnlocked = it }
+            assertEquals(true, decoyUnlocked)
+            assertTrue(vm2.uiState.value.isUnlocked)
+            assertTrue(vm2.uiState.value.isDecoySession)
+
+            vm2.setScreenProtectionEnabled(false)
+            assertTrue(vm2.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity2.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            vm2.setCalculatorDisguiseEnabled(false)
+            assertTrue(vm2.uiState.value.isCalculatorDisguiseEnabled)
+
+            // Lock and unlock Primary PIN via submitPin -> can restore standard launcher icon cleanly.
+            vm2.lockVault()
+            var primaryUnlocked: Boolean? = null
+            vm2.submitPin("2468") { primaryUnlocked = it }
+            assertEquals(true, primaryUnlocked)
+            assertTrue(vm2.uiState.value.isUnlocked)
+            assertFalse(vm2.uiState.value.isDecoySession)
+
+            vm2.setCalculatorDisguiseEnabled(false)
+            assertFalse(vm2.uiState.value.isCalculatorDisguiseEnabled)
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(vaultAlias))
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(calcAlias))
+
+            controller2.pause().stop().destroy()
+        } finally {
+            launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
             MainActivity.viewModelFactoryOverride = null
         }
     }

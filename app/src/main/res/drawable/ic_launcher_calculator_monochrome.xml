@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Calculator outer silhouette with cutouts for LCD window and 5 keypad buttons -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M34,24h40c3.31,0 6,2.69 6,6v48c0,3.31 -2.69,6 -6,6H34c-3.31,0 -6,-2.69 -6,-6V30C28,26.69 30.69,24 34,24zM34,30c-1.1,0 -2,0.9 -2,2v10c0,1.1 0.9,2 2,2h40c1.1,0 2,-0.9 2,-2V32c0,-1.1 -0.9,-2 -2,-2H34zM35,50c-1.1,0 -2,0.9 -2,2v8c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2v-8c0,-1.1 -0.9,-2 -2,-2H35zM50,50c-1.1,0 -2,0.9 -2,2v8c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2v-8c0,-1.1 -0.9,-2 -2,-2H50zM65,50c-1.1,0 -2,0.9 -2,2v8c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2v-8c0,-1.1 -0.9,-2 -2,-2H65zM35,66c-1.1,0 -2,0.9 -2,2v8c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2v-8c0,-1.1 -0.9,-2 -2,-2H35zM50,66c-1.1,0 -2,0.9 -2,2v8c0,1.1 0.9,2 2,2h23c1.1,0 2,-0.9 2,-2v-8c0,-1.1 -0.9,-2 -2,-2H50z" />
+</vector>

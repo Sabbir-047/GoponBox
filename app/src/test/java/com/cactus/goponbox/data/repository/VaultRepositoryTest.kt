@@ -77,6 +77,10 @@ class VaultRepositoryTest {
         viewerEphemeralDir.deleteRecursively()
         sourceStagingDir.deleteRecursively()
         sourceStagingDir.mkdirs()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
 
         database = Room.inMemoryDatabaseBuilder(context, VaultDatabase::class.java)
             .allowMainThreadQueries()
@@ -104,6 +108,10 @@ class VaultRepositoryTest {
         tempDecryptedDir.deleteRecursively()
         viewerEphemeralDir.deleteRecursively()
         sourceStagingDir.deleteRecursively()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         DeletableTestProvider.clearEntries()
     }
 
@@ -594,6 +602,26 @@ class VaultRepositoryTest {
         assertEquals(1, repository.recoverOrphanedBlobs(isDecoy = false))
         assertEquals(2, repository.getVaultFilesSnapshot(isDecoy = false).size)
         assertEquals(1, repository.getVaultFilesSnapshot(isDecoy = true).size)
+    }
+
+    @Test
+    fun screenProtectionPreferenceDefaultsEnabledAndPersistsAcrossInstances() {
+        assertTrue(repository.isScreenProtectionEnabled())
+
+        repository.setScreenProtectionEnabled(false)
+        assertFalse(repository.isScreenProtectionEnabled())
+
+        val reloadedRepository = VaultRepository(
+            context = context,
+            vaultDao = vaultDao,
+            cryptoEngine = testCryptoEngine,
+            ioDispatcher = UnconfinedTestDispatcher(),
+            fileUriResolver = { file -> Uri.fromFile(file) }
+        )
+        assertFalse(reloadedRepository.isScreenProtectionEnabled())
+
+        reloadedRepository.setScreenProtectionEnabled(true)
+        assertTrue(repository.isScreenProtectionEnabled())
     }
 
     class DeletableTestProvider : ContentProvider() {

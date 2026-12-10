@@ -25,6 +25,8 @@ data class VaultUiState(
     val isDecoyPinConfigured: Boolean = false,
     val isDecoySession: Boolean = false,
     val isPanicLockEnabled: Boolean = true,
+    val isScreenProtectionEnabled: Boolean = true,
+    val isCalculatorDisguiseEnabled: Boolean = false,
     val isPinEntryMode: Boolean = false,
     val enteredPin: String = "",
     val pinFailedAttempts: Int = 0,

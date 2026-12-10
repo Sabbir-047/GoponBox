@@ -11,6 +11,7 @@ import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.BiometricAuthResult
 import com.cactus.goponbox.security.CorruptedBackupException
 import com.cactus.goponbox.security.InvalidBackupPassphraseException
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PinUnlockMode
 import com.cactus.goponbox.security.PinVerificationResult
@@ -46,11 +47,16 @@ class VaultViewModel(
     private val biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
     private val pinSecurityManager: PinSecurityManager? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
+    private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
+    private val launcherDisguiseManager: LauncherDisguiseManager? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        VaultUiState(isPanicLockEnabled = repository.isPanicLockEnabled())
+        VaultUiState(
+            isPanicLockEnabled = repository.isPanicLockEnabled(),
+            isScreenProtectionEnabled = repository.isScreenProtectionEnabled(),
+            isCalculatorDisguiseEnabled = launcherDisguiseManager?.isCalculatorDisguiseEnabled() ?: false
+        )
     )
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
@@ -277,17 +283,39 @@ class VaultViewModel(
      * Submits the currently entered PIN on the lock screen for PBKDF2 + Keystore verification.
      */
     fun submitEnteredPin() {
-        unlockWithPin(_uiState.value.enteredPin)
+        submitPin(_uiState.value.enteredPin)
+    }
+
+    /**
+     * Verifies [candidatePin] via [PinSecurityManager] and optionally notifies [onCompleted] with
+     * whether the vault unlocked (`true` for primary or decoy mode, `false` otherwise).
+     */
+    fun submitPin(
+        candidatePin: String,
+        onCompleted: ((unlocked: Boolean) -> Unit)? = null
+    ) {
+        unlockWithPin(candidatePin, onCompleted)
     }
 
     /**
      * Verifies [candidatePin] via [PinSecurityManager] and unlocks on success or enforces cooldown.
      */
-    fun unlockWithPin(candidatePin: String) {
-        if (_uiState.value.isUnlocked || _uiState.value.isVerifyingPin) return
+    fun unlockWithPin(
+        candidatePin: String,
+        onCompleted: ((unlocked: Boolean) -> Unit)? = null
+    ) {
+        if (_uiState.value.isUnlocked || _uiState.value.isVerifyingPin) {
+            onCompleted?.invoke(false)
+            return
+        }
         val manager = pinSecurityManager
         if (manager == null) {
-            onAuthenticationFailed("Custom vault PIN manager is unavailable.")
+            if (_uiState.value.isCalculatorDisguiseEnabled) {
+                _uiState.update { it.copy(isUnlocked = false, errorMessage = null) }
+            } else {
+                onAuthenticationFailed("Custom vault PIN manager is unavailable.")
+            }
+            onCompleted?.invoke(false)
             return
         }
 
@@ -307,9 +335,15 @@ class VaultViewModel(
                             openPinSettings = false,
                             isDecoySession = result.mode == PinUnlockMode.VALID_DECOY
                         )
+                        onCompleted?.invoke(true)
                     }
                     is PinVerificationResult.InvalidFormat -> {
-                        onAuthenticationFailed(result.reason)
+                        if (_uiState.value.isCalculatorDisguiseEnabled) {
+                            _uiState.update { it.copy(isUnlocked = false, errorMessage = null) }
+                        } else {
+                            onAuthenticationFailed(result.reason)
+                        }
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.Incorrect -> {
                         _uiState.update {
@@ -317,9 +351,14 @@ class VaultViewModel(
                                 isUnlocked = false,
                                 pinFailedAttempts = result.failedAttempts,
                                 pinCooldownRemainingSeconds = 0,
-                                errorMessage = "Incorrect PIN. ${result.remainingAttempts} attempt${if (result.remainingAttempts == 1) "" else "s"} remaining before cooldown."
+                                errorMessage = if (it.isCalculatorDisguiseEnabled) {
+                                    null
+                                } else {
+                                    "Incorrect PIN. ${result.remainingAttempts} attempt${if (result.remainingAttempts == 1) "" else "s"} remaining before cooldown."
+                                }
                             )
                         }
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.CooldownActive -> {
                         val seconds = millisToWholeSeconds(result.remainingMillis)
@@ -328,10 +367,11 @@ class VaultViewModel(
                                 isUnlocked = false,
                                 pinFailedAttempts = result.failedAttempts,
                                 pinCooldownRemainingSeconds = seconds,
-                                errorMessage = cooldownMessage(seconds)
+                                errorMessage = if (it.isCalculatorDisguiseEnabled) null else cooldownMessage(seconds)
                             )
                         }
                         startCooldownTicker()
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.NotConfigured -> {
                         _uiState.update {
@@ -341,22 +381,29 @@ class VaultViewModel(
                                 isPinEntryMode = false,
                                 pinFailedAttempts = 0,
                                 pinCooldownRemainingSeconds = 0,
-                                errorMessage = "Vault PIN is not configured."
+                                errorMessage = if (it.isCalculatorDisguiseEnabled) null else "Vault PIN is not configured."
                             )
                         }
+                        onCompleted?.invoke(false)
                     }
                 }
             } catch (e: CancellationException) {
                 _uiState.update { it.copy(enteredPin = "", isVerifyingPin = false) }
+                onCompleted?.invoke(false)
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         enteredPin = "",
                         isVerifyingPin = false,
-                        errorMessage = t.message ?: "Failed to verify vault PIN."
+                        errorMessage = if (it.isCalculatorDisguiseEnabled) {
+                            null
+                        } else {
+                            t.message ?: "Failed to verify vault PIN."
+                        }
                     )
                 }
+                onCompleted?.invoke(false)
             }
         }
     }
@@ -437,11 +484,15 @@ class VaultViewModel(
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 manager.clearPin()
+                if (launcherDisguiseManager?.isCalculatorDisguiseEnabled() == true) {
+                    launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
+                }
             }
             _uiState.update {
                 it.copy(
                     isPinConfigured = false,
                     isDecoyPinConfigured = false,
+                    isCalculatorDisguiseEnabled = false,
                     isPinEntryMode = false,
                     enteredPin = "",
                     pinFailedAttempts = 0,
@@ -549,6 +600,60 @@ class VaultViewModel(
                     "Face-down panic lock enabled."
                 } else {
                     "Face-down panic lock disabled."
+                }
+            )
+        }
+    }
+
+    /**
+     * Toggles live window `FLAG_SECURE` screen protection. Allowed only when unlocked in the
+     * primary vault (`!isDecoySession`).
+     */
+    fun setScreenProtectionEnabled(enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        repository.setScreenProtectionEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isScreenProtectionEnabled = enabled,
+                statusMessage = if (enabled) {
+                    "Screen protection (FLAG_SECURE) enabled."
+                } else {
+                    "Screen protection off for live presentation."
+                }
+            )
+        }
+    }
+
+    /**
+     * Toggles Calculator launcher & lock-screen disguise. Allowed only when unlocked in the
+     * primary vault (`!isDecoySession`) with a primary PIN already configured.
+     */
+    fun setCalculatorDisguiseEnabled(enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        if (!state.isPinConfigured) {
+            _uiState.update {
+                it.copy(errorMessage = "Configure a Vault PIN before enabling Calculator Disguise.")
+            }
+            return
+        }
+        val manager = launcherDisguiseManager
+        if (manager == null) {
+            _uiState.update {
+                it.copy(errorMessage = "Calculator disguise manager is unavailable.")
+            }
+            return
+        }
+        manager.setCalculatorDisguiseEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isCalculatorDisguiseEnabled = enabled,
+                errorMessage = null,
+                statusMessage = if (enabled) {
+                    "Calculator disguise enabled. Enter PIN and tap = to unlock."
+                } else {
+                    "Calculator disguise disabled. Vault launcher restored."
                 }
             )
         }
@@ -667,7 +772,9 @@ class VaultViewModel(
                 }
                 val seconds = millisToWholeSeconds(remainingMs)
                 _uiState.update { state ->
-                    val updatedError = if (state.isPinEntryMode || state.errorMessage?.startsWith("Too many incorrect PIN attempts") == true) {
+                    val updatedError = if (!state.isCalculatorDisguiseEnabled &&
+                        (state.isPinEntryMode || state.errorMessage?.startsWith("Too many incorrect PIN attempts") == true)
+                    ) {
                         cooldownMessage(seconds)
                     } else {
                         state.errorMessage
@@ -1616,7 +1723,8 @@ class VaultViewModel(
             biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
             pinSecurityManager: PinSecurityManager? = null,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-            backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
+            backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
+            launcherDisguiseManager: LauncherDisguiseManager? = null
         ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -1629,7 +1737,8 @@ class VaultViewModel(
                         biometricAuthManager = biometricAuthManager,
                         pinSecurityManager = pinSecurityManager,
                         ioDispatcher = ioDispatcher,
-                        backupManager = backupManager
+                        backupManager = backupManager,
+                        launcherDisguiseManager = launcherDisguiseManager
                     ) as T
                 }
             }
