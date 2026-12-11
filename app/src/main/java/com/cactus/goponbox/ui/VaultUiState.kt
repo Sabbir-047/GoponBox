@@ -54,7 +54,9 @@ data class VaultUiState(
     val isRestoringBackup: Boolean = false,
     val pendingBackupExportFileName: String? = null,
     val pendingBackupImportPicker: Boolean = false,
-    val pendingBackupImportUri: Uri? = null
+    val pendingBackupImportUri: Uri? = null,
+    val showPrivateCamera: Boolean = false,
+    val isCapturingPrivatePhoto: Boolean = false
 ) {
     /**
      * Sorted distinct folder labels across persisted empty folders and vault items.

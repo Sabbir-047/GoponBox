@@ -1265,6 +1265,120 @@ class VaultEndToEndTest {
         }
     }
 
+    @Test
+    fun zeroGalleryPrivateCameraPermissionGuardAndEndToEndFlow() = runTest(testDispatcher) {
+        val packageInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        assertTrue(
+            "AndroidManifest must declare CAMERA permission",
+            packageInfo.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+        )
+
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+            val app = activity.application
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Permission denied flow: permission prompt keeps vault unlocked across onStop().
+            Shadows.shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+            activity.requestOpenPrivateCamera()
+            val deniedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("RequestPermission launcher must start permission activity", deniedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.pause().stop()
+            assertTrue("Vault must remain unlocked during system camera permission dialog", activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            val deniedResult = Intent().apply {
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES",
+                    arrayOf(Manifest.permission.CAMERA)
+                )
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS",
+                    intArrayOf(PackageManager.PERMISSION_DENIED)
+                )
+            }
+            Shadows.shadowOf(activity).receiveResult(deniedReq.intent, Activity.RESULT_OK, deniedResult)
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+
+            // 2. Permission granted via dialog callback opens Private Camera without writing temp files.
+            activity.requestOpenPrivateCamera()
+            val grantedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Second RequestPermission launch must dispatch cleanly", grantedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            controller.pause().stop()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            val grantedResult = Intent().apply {
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES",
+                    arrayOf(Manifest.permission.CAMERA)
+                )
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS",
+                    intArrayOf(PackageManager.PERMISSION_GRANTED)
+                )
+            }
+            Shadows.shadowOf(activity).receiveResult(grantedReq.intent, Activity.RESULT_OK, grantedResult)
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.showPrivateCamera)
+
+            // 3. Capturing a JPEG photo encrypts directly into vault_blobs, inherits folder, zeroes buffer.
+            activityViewModel.createFolder("Receipts")
+            activityViewModel.selectFolderFilter("Receipts")
+            val jpegPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 5, 6, 7, 0xFF.toByte(), 0xD9.toByte())
+            val mutableBuffer = jpegPayload.copyOf()
+            activityViewModel.saveCapturedPrivatePhoto(mutableBuffer)
+
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+            assertTrue(mutableBuffer.all { it == 0.toByte() })
+            val savedPhoto = activityViewModel.uiState.value.files.single()
+            assertEquals("Receipts", savedPhoto.folderName)
+            assertEquals("image/jpeg", savedPhoto.mimeType)
+            assertTrue(Regex("""^Private_Photo_\d{8}_\d{6}\.jpg$""").matches(savedPhoto.originalName))
+            assertArrayEquals(jpegPayload, repository.decryptDocumentBytes(savedPhoto.id))
+            assertFalse(context.cacheDir.walkTopDown().any { it.isFile && it.extension.equals("jpg", ignoreCase = true) })
+
+            // 4. When permission is already granted, requestOpenPrivateCamera opens immediately without picker guard,
+            // and normal backgrounding dismisses the camera & locks the vault.
+            Shadows.shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+            activity.requestOpenPrivateCamera()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.pause().stop()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
     class E2eDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 

@@ -15,6 +15,7 @@ import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PinUnlockMode
 import com.cactus.goponbox.security.PinVerificationResult
+import com.cactus.goponbox.security.PrivateCameraCapture
 import com.cactus.goponbox.security.VaultBackupManager
 import java.io.FileNotFoundException
 import java.text.SimpleDateFormat
@@ -703,7 +704,9 @@ class VaultViewModel(
                 pendingRestoreDocument = null,
                 pendingBackupExportFileName = null,
                 pendingBackupImportPicker = false,
-                pendingBackupImportUri = null
+                pendingBackupImportUri = null,
+                showPrivateCamera = false,
+                isCapturingPrivatePhoto = false
             )
         }
         previousViewer?.dispose()
@@ -1696,6 +1699,106 @@ class VaultViewModel(
      */
     fun reportError(message: String) {
         _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    /**
+     * Opens the in-app zero-gallery Private Camera overlay if the vault is currently unlocked.
+     */
+    fun openPrivateCamera() {
+        if (!_uiState.value.isUnlocked) return
+        _uiState.update {
+            it.copy(
+                showPrivateCamera = true,
+                isCapturingPrivatePhoto = false,
+                errorMessage = null
+            )
+        }
+    }
+
+    /**
+     * Closes the in-app zero-gallery Private Camera overlay cleanly.
+     */
+    fun closePrivateCamera() {
+        _uiState.update {
+            it.copy(
+                showPrivateCamera = false,
+                isCapturingPrivatePhoto = false
+            )
+        }
+    }
+
+    /**
+     * Encrypts [jpegBytes] directly into `filesDir/vault_blobs` without writing plaintext files
+     * to `cacheDir` or external storage, inheriting any active non-special folder filter and
+     * isolating primary vs decoy captures. Zeroes [jpegBytes] in `finally`.
+     */
+    fun saveCapturedPrivatePhoto(jpegBytes: ByteArray) {
+        val state = _uiState.value
+        if (!state.isUnlocked) {
+            jpegBytes.fill(0)
+            _uiState.update {
+                it.copy(
+                    showPrivateCamera = false,
+                    isCapturingPrivatePhoto = false,
+                    errorMessage = "Vault is locked. Authenticate before capturing private photos."
+                )
+            }
+            return
+        }
+        if (jpegBytes.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    isCapturingPrivatePhoto = false,
+                    errorMessage = "Captured photo frame was empty."
+                )
+            }
+            return
+        }
+
+        val inheritedFolder = state.selectedFolder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+        val isDecoySession = state.isDecoySession
+        val fileName = PrivateCameraCapture.createTimestampedFileName()
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isCapturingPrivatePhoto = true,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            try {
+                val saved = repository.importDecryptedBytes(
+                    originalName = fileName,
+                    mimeType = PrivateCameraCapture.JPEG_MIME_TYPE,
+                    payload = jpegBytes,
+                    folderName = inheritedFolder,
+                    isNote = false,
+                    isDecoy = isDecoySession
+                )
+                _uiState.update {
+                    it.copy(
+                        showPrivateCamera = false,
+                        isCapturingPrivatePhoto = false,
+                        statusMessage = "Captured and encrypted \"${saved.originalName}\" in vault."
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isCapturingPrivatePhoto = false) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isCapturingPrivatePhoto = false,
+                        errorMessage = t.message ?: "Failed to encrypt captured photo."
+                    )
+                }
+            } finally {
+                jpegBytes.fill(0)
+            }
+        }
     }
 
     /**

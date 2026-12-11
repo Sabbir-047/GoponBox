@@ -1,9 +1,11 @@
 package com.cactus.goponbox
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -22,6 +24,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -129,6 +132,11 @@ class MainActivity : FragmentActivity() {
     private val backupImportLauncher: ActivityResultLauncher<Array<String>> =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { selectedUri ->
             onBackupImportPickerResult(selectedUri)
+        }
+
+    private val cameraPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            onCameraPermissionResult(granted)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -249,6 +257,10 @@ class MainActivity : FragmentActivity() {
                         viewModel.saveNote(title, content, folder)
                     },
                     onDismissNoteEditor = viewModel::closeNoteEditor,
+                    onPrivateCameraClick = ::requestOpenPrivateCamera,
+                    onDismissPrivateCamera = viewModel::closePrivateCamera,
+                    onCapturePrivatePhoto = viewModel::saveCapturedPrivatePhoto,
+                    onPrivateCameraError = viewModel::reportError,
                     onImportClick = { launchOpenDocumentPicker() },
                     onOpenDocument = viewModel::requestOpenDocument,
                     onCloseViewer = viewModel::closeDocumentViewer,
@@ -360,6 +372,33 @@ class MainActivity : FragmentActivity() {
         isLaunchingDocumentPicker = false
         syncPanicSensorRegistration()
         viewModel.onBackupImportUriSelected(selectedUri)
+    }
+
+    internal fun requestOpenPrivateCamera() {
+        if (!viewModel.uiState.value.isUnlocked) return
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPermission) {
+            viewModel.openPrivateCamera()
+        } else {
+            launchDocumentPickerSafely {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    internal fun onCameraPermissionResult(granted: Boolean) {
+        isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
+        if (granted) {
+            viewModel.openPrivateCamera()
+        } else {
+            viewModel.reportError(
+                "Camera permission is required for Zero-Gallery Private Camera."
+            )
+        }
     }
 
     internal fun launchMediaDeletePrompt(sourceUri: Uri, documentName: String?) {

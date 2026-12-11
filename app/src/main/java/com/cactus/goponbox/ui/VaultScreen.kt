@@ -1,5 +1,13 @@
 package com.cactus.goponbox.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.view.WindowManager
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -38,9 +47,12 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
@@ -72,6 +84,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,6 +96,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -92,10 +107,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.security.CalculatorEngine
 import com.cactus.goponbox.security.PinSecurityManager
+import com.cactus.goponbox.security.PrivateCameraCapture
 import java.util.Locale
 
 private val Slate950 = Color(0xFF090D16)
@@ -200,6 +222,10 @@ fun VaultRootScreen(
     onEditNoteFromViewer: (String) -> Unit = {},
     onSaveNote: (String, String, String?) -> Unit = { _, _, _ -> },
     onDismissNoteEditor: () -> Unit = {},
+    onPrivateCameraClick: () -> Unit = {},
+    onDismissPrivateCamera: () -> Unit = {},
+    onCapturePrivatePhoto: (ByteArray) -> Unit = {},
+    onPrivateCameraError: (String) -> Unit = {},
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
     onCloseViewer: () -> Unit = {},
@@ -249,6 +275,7 @@ fun VaultRootScreen(
                     onCreateFolder = onCreateFolder,
                     onUpdateItemFolder = onUpdateItemFolder,
                     onNewNoteClick = onNewNoteClick,
+                    onPrivateCameraClick = onPrivateCameraClick,
                     onImportClick = onImportClick,
                     onOpenDocument = onOpenDocument,
                     onRestoreDocument = onRestoreDocument,
@@ -275,6 +302,16 @@ fun VaultRootScreen(
                     availableFolders = uiState.availableFolders,
                     onDismiss = onDismissNoteEditor,
                     onSave = onSaveNote
+                )
+            }
+
+            if (uiState.showPrivateCamera) {
+                PrivateCameraDialog(
+                    isScreenProtectionEnabled = uiState.isScreenProtectionEnabled,
+                    isCapturing = uiState.isCapturingPrivatePhoto,
+                    onDismiss = onDismissPrivateCamera,
+                    onPhotoCaptured = onCapturePrivatePhoto,
+                    onError = onPrivateCameraError
                 )
             }
         }
@@ -686,6 +723,7 @@ private fun UnlockedVaultScreen(
     onCreateFolder: (String) -> Unit,
     onUpdateItemFolder: (String, String?) -> Unit,
     onNewNoteClick: () -> Unit,
+    onPrivateCameraClick: () -> Unit,
     onImportClick: () -> Unit,
     onOpenDocument: (String) -> Unit,
     onRestoreDocument: (String) -> Unit,
@@ -834,11 +872,33 @@ private fun UnlockedVaultScreen(
             }
         },
         floatingActionButton = {
-            val actionsEnabled = !uiState.isImporting && !uiState.isRestoring && !uiState.isBackingUp && !uiState.isRestoringBackup
+            val actionsEnabled = !uiState.isImporting &&
+                !uiState.isRestoring &&
+                !uiState.isBackingUp &&
+                !uiState.isRestoringBackup &&
+                !uiState.isCapturingPrivatePhoto
             Column(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        if (actionsEnabled) {
+                            onPrivateCameraClick()
+                        }
+                    },
+                    containerColor = Slate800,
+                    contentColor = Emerald400,
+                    icon = {
+                        Icon(imageVector = Icons.Rounded.PhotoCamera, contentDescription = null)
+                    },
+                    text = {
+                        Text(
+                            text = "Private Camera",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                )
                 ExtendedFloatingActionButton(
                     onClick = {
                         if (actionsEnabled) {
@@ -2583,5 +2643,381 @@ private fun CalculatorKeyButton(
             fontSize = 24.sp,
             fontWeight = FontWeight.Medium
         )
+    }
+}
+
+@Composable
+internal fun PrivateCameraDialog(
+    isScreenProtectionEnabled: Boolean,
+    isCapturing: Boolean,
+    onDismiss: () -> Unit,
+    onPhotoCaptured: (ByteArray) -> Unit,
+    onError: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val previewView = remember(context) { PreviewView(context) }
+
+    var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
+    var flashEnabled by remember { mutableStateOf(false) }
+    var hasFlashUnit by remember { mutableStateOf(false) }
+    var isLocalCapturing by remember { mutableStateOf(false) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var cameraHint by remember { mutableStateOf<String?>(null) }
+    var activeImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    val hasCameraPermission = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.CAMERA
+    ) == PackageManager.PERMISSION_GRANTED
+
+    Dialog(
+        onDismissRequest = {
+            if (!isCapturing && !isLocalCapturing) {
+                onDismiss()
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(dialogWindow, isScreenProtectionEnabled) {
+            if (dialogWindow != null) {
+                if (isScreenProtectionEnabled) {
+                    dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+
+        DisposableEffect(lifecycleOwner, hasCameraPermission, lensFacing) {
+            var disposed = false
+            activeImageCapture = null
+            if (!hasCameraPermission) {
+                cameraError = "Camera permission is required to capture zero-gallery photos."
+                return@DisposableEffect onDispose {}
+            }
+
+            val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+            cameraProviderFuture.addListener(
+                {
+                    if (disposed) return@addListener
+                    try {
+                        val provider = cameraProviderFuture.get()
+                        boundProvider = provider
+
+                        val requestedSelector = CameraSelector.Builder()
+                            .requireLensFacing(lensFacing)
+                            .build()
+                        val resolvedSelector = when {
+                            provider.hasCamera(requestedSelector) -> requestedSelector
+                            provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> {
+                                lensFacing = CameraSelector.LENS_FACING_BACK
+                                CameraSelector.DEFAULT_BACK_CAMERA
+                            }
+                            provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> {
+                                lensFacing = CameraSelector.LENS_FACING_FRONT
+                                CameraSelector.DEFAULT_FRONT_CAMERA
+                            }
+                            else -> null
+                        }
+
+                        if (resolvedSelector == null) {
+                            cameraError = "No hardware camera is available on this device."
+                            return@addListener
+                        }
+
+                        val preview = Preview.Builder().build().also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
+                        val imageCapture = ImageCapture.Builder()
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                            .build()
+
+                        provider.unbindAll()
+                        val camera = provider.bindToLifecycle(
+                            lifecycleOwner,
+                            resolvedSelector,
+                            preview,
+                            imageCapture
+                        )
+                        val flashAvailable = camera.cameraInfo.hasFlashUnit()
+                        hasFlashUnit = flashAvailable
+                        imageCapture.flashMode = if (flashEnabled && flashAvailable) {
+                            ImageCapture.FLASH_MODE_ON
+                        } else {
+                            ImageCapture.FLASH_MODE_OFF
+                        }
+                        activeImageCapture = imageCapture
+                        cameraError = null
+                    } catch (t: Throwable) {
+                        activeImageCapture = null
+                        cameraError = t.message ?: "Unable to initialize device camera."
+                    }
+                },
+                mainExecutor
+            )
+
+            onDispose {
+                disposed = true
+                activeImageCapture = null
+                runCatching { boundProvider?.unbindAll() }
+            }
+        }
+
+        LaunchedEffect(flashEnabled, hasFlashUnit, activeImageCapture) {
+            activeImageCapture?.flashMode = if (flashEnabled && hasFlashUnit) {
+                ImageCapture.FLASH_MODE_ON
+            } else {
+                ImageCapture.FLASH_MODE_OFF
+            }
+        }
+
+        val captureBusy = isCapturing || isLocalCapturing
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            if (hasCameraPermission && cameraError == null) {
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(
+                    onClick = {
+                        if (!captureBusy) {
+                            onDismiss()
+                        }
+                    },
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Slate900.copy(alpha = 0.78f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close Private Camera",
+                        tint = Slate100
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Slate900.copy(alpha = 0.82f),
+                    border = BorderStroke(1.dp, Emerald400.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "Zero-Gallery Capture",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Emerald400,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = {
+                            if (hasFlashUnit) {
+                                flashEnabled = !flashEnabled
+                                cameraHint = null
+                            } else {
+                                cameraHint = "Flash unavailable on active lens."
+                            }
+                        },
+                        enabled = !captureBusy && activeImageCapture != null,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Slate900.copy(alpha = 0.78f))
+                    ) {
+                        Icon(
+                            imageVector = if (flashEnabled && hasFlashUnit) {
+                                Icons.Rounded.FlashOn
+                            } else {
+                                Icons.Rounded.FlashOff
+                            },
+                            contentDescription = if (flashEnabled) "Disable Flash" else "Enable Flash",
+                            tint = if (flashEnabled && hasFlashUnit) Amber400 else Slate100
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val nextFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                CameraSelector.LENS_FACING_FRONT
+                            } else {
+                                CameraSelector.LENS_FACING_BACK
+                            }
+                            val nextSelector = CameraSelector.Builder()
+                                .requireLensFacing(nextFacing)
+                                .build()
+                            val provider = boundProvider
+                            if (provider != null && !runCatching { provider.hasCamera(nextSelector) }.getOrDefault(false)) {
+                                cameraHint = "Alternate lens unavailable on this device."
+                            } else {
+                                cameraHint = null
+                                flashEnabled = false
+                                lensFacing = nextFacing
+                            }
+                        },
+                        enabled = !captureBusy && hasCameraPermission,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Slate900.copy(alpha = 0.78f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cameraswitch,
+                            contentDescription = "Switch Camera Lens",
+                            tint = Slate100
+                        )
+                    }
+                }
+            }
+
+            if (cameraError != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Slate900),
+                    border = BorderStroke(1.dp, Rose400.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = null,
+                            tint = Rose400,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Text(
+                            text = "Camera Unavailable",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Slate100
+                        )
+                        Text(
+                            text = cameraError.orEmpty(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Slate400,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = onDismiss,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Emerald500,
+                                contentColor = Emerald950
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Close", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 28.dp, start = 20.dp, end = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                cameraHint?.let { hintText ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Slate900.copy(alpha = 0.86f)
+                    ) {
+                        Text(
+                            text = hintText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Slate100,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(78.dp)
+                        .clip(CircleShape)
+                        .border(3.dp, Color.White, CircleShape)
+                        .padding(6.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val capture = activeImageCapture ?: return@Button
+                            if (captureBusy) return@Button
+                            isLocalCapturing = true
+                            cameraHint = null
+                            PrivateCameraCapture.captureInMemory(
+                                imageCapture = capture,
+                                executor = mainExecutor,
+                                onImageCaptured = { bytes ->
+                                    isLocalCapturing = false
+                                    onPhotoCaptured(bytes)
+                                },
+                                onError = { err ->
+                                    isLocalCapturing = false
+                                    val msg = err.message ?: "Failed to capture image."
+                                    cameraError = msg
+                                    onError(msg)
+                                }
+                            )
+                        },
+                        enabled = !captureBusy && activeImageCapture != null && cameraError == null,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Emerald500,
+                            disabledContainerColor = Slate700
+                        ),
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (captureBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(26.dp),
+                                strokeWidth = 2.5.dp,
+                                color = Emerald950
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.PhotoCamera,
+                                contentDescription = "Capture Encrypted Photo",
+                                tint = Emerald950,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

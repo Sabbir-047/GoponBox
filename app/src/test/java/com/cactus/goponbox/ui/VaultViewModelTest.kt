@@ -743,6 +743,74 @@ class VaultViewModelTest {
         assertFalse(launcherDisguiseManager.isCalculatorDisguiseEnabled())
     }
 
+    @Test
+    fun privateCameraCaptureEncryptsInMemoryInheritsFolderIsolatesDecoyAndClearsCacheAndState() = runTest {
+        val sampleJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 10, 20, 30, 0xFF.toByte(), 0xD9.toByte())
+
+        // Locked: cannot open camera or save photo.
+        viewModel.openPrivateCamera()
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        val lockedPayload = sampleJpeg.copyOf()
+        viewModel.saveCapturedPrivatePhoto(lockedPayload)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+        assertTrue(lockedPayload.all { it == 0.toByte() })
+        assertTrue(repository.getVaultFilesSnapshot(isDecoy = false).isEmpty())
+
+        // Unlock primary vault and select special Notes filter token -> must NOT become folder name.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1122", "1122")
+        viewModel.setDecoyPin("8899", "8899")
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+
+        val transientBytes = sampleJpeg.copyOf()
+        viewModel.saveCapturedPrivatePhoto(transientBytes)
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        assertFalse(viewModel.uiState.value.isCapturingPrivatePhoto)
+        assertTrue("Transient captured JPEG array must be zeroed in finally", transientBytes.all { it == 0.toByte() })
+
+        val primaryDocs = repository.getVaultFilesSnapshot(isDecoy = false)
+        assertEquals(1, primaryDocs.size)
+        val photo1 = primaryDocs.first()
+        assertTrue(Regex("""^Private_Photo_\d{8}_\d{6}\.jpg$""").matches(photo1.originalName))
+        assertEquals("image/jpeg", photo1.mimeType)
+        assertNull("Special __NOTES__ token must not become a folder name", photo1.folderName)
+        assertFalse(photo1.isNote)
+        assertArrayEquals(sampleJpeg, repository.decryptDocumentBytes(photo1.id))
+        assertTrue(File(vaultBlobsDir, photo1.encryptedFileName).exists())
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+        assertFalse(context.cacheDir.walkTopDown().any { it.isFile && it.extension.equals("jpg", ignoreCase = true) })
+
+        // Create and select folder -> captured photo inherits active folder.
+        viewModel.createFolder("Passports")
+        viewModel.selectFolderFilter("Passports")
+        viewModel.saveCapturedPrivatePhoto(sampleJpeg.copyOf())
+        val folderPhoto = repository.getVaultFilesSnapshot(isDecoy = false).first { it.id != photo1.id }
+        assertEquals("Passports", folderPhoto.folderName)
+
+        // lockVault immediately dismisses an active private camera overlay.
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        assertFalse(viewModel.uiState.value.isCapturingPrivatePhoto)
+
+        // Decoy session capture stays isolated under isDecoy = true.
+        viewModel.unlockWithPin("8899")
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+        val decoyBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 77, 88, 0xFF.toByte(), 0xD9.toByte())
+        viewModel.saveCapturedPrivatePhoto(decoyBytes.copyOf())
+        val decoyDocs = repository.getVaultFilesSnapshot(isDecoy = true)
+        assertEquals(1, decoyDocs.size)
+        assertArrayEquals(decoyBytes, repository.decryptDocumentBytes(decoyDocs.first().id))
+        assertEquals(2, repository.getVaultFilesSnapshot(isDecoy = false).size)
+    }
+
     class TestDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 
