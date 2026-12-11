@@ -11,9 +11,11 @@ import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.BiometricAuthResult
 import com.cactus.goponbox.security.CorruptedBackupException
 import com.cactus.goponbox.security.InvalidBackupPassphraseException
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PinUnlockMode
 import com.cactus.goponbox.security.PinVerificationResult
+import com.cactus.goponbox.security.PrivateCameraCapture
 import com.cactus.goponbox.security.VaultBackupManager
 import java.io.FileNotFoundException
 import java.text.SimpleDateFormat
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -46,11 +49,17 @@ class VaultViewModel(
     private val biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
     private val pinSecurityManager: PinSecurityManager? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
+    private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
+    private val launcherDisguiseManager: LauncherDisguiseManager? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        VaultUiState(isPanicLockEnabled = repository.isPanicLockEnabled())
+        VaultUiState(
+            isPanicLockEnabled = repository.isPanicLockEnabled(),
+            isScreenProtectionEnabled = repository.isScreenProtectionEnabled(),
+            isCalculatorDisguiseEnabled = launcherDisguiseManager?.isCalculatorDisguiseEnabled() ?: false,
+            isIntruderSnapEnabled = repository.isIntruderSnapEnabled()
+        )
     )
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
@@ -93,6 +102,16 @@ class VaultViewModel(
                         )
                     )
                 }
+            }
+        }
+        val primaryLogAccessFlow = uiState
+            .map { it.isUnlocked && !it.isDecoySession }
+            .distinctUntilChanged()
+        viewModelScope.launch {
+            primaryLogAccessFlow.flatMapLatest { canViewLogs ->
+                if (canViewLogs) repository.observeBreakInLogs() else flowOf(emptyList())
+            }.collect { logs ->
+                _uiState.update { it.copy(breakInLogs = logs) }
             }
         }
         refreshPinState()
@@ -158,6 +177,7 @@ class VaultViewModel(
                 pinCooldownRemainingSeconds = 0,
                 isVerifyingPin = false,
                 openPinSettingsRequested = openPinSettings && !isDecoySession,
+                pendingIntruderCaptureLogId = null,
                 decoySessionFolders = emptyList(),
                 errorMessage = null
             )
@@ -277,17 +297,39 @@ class VaultViewModel(
      * Submits the currently entered PIN on the lock screen for PBKDF2 + Keystore verification.
      */
     fun submitEnteredPin() {
-        unlockWithPin(_uiState.value.enteredPin)
+        submitPin(_uiState.value.enteredPin)
+    }
+
+    /**
+     * Verifies [candidatePin] via [PinSecurityManager] and optionally notifies [onCompleted] with
+     * whether the vault unlocked (`true` for primary or decoy mode, `false` otherwise).
+     */
+    fun submitPin(
+        candidatePin: String,
+        onCompleted: ((unlocked: Boolean) -> Unit)? = null
+    ) {
+        unlockWithPin(candidatePin, onCompleted)
     }
 
     /**
      * Verifies [candidatePin] via [PinSecurityManager] and unlocks on success or enforces cooldown.
      */
-    fun unlockWithPin(candidatePin: String) {
-        if (_uiState.value.isUnlocked || _uiState.value.isVerifyingPin) return
+    fun unlockWithPin(
+        candidatePin: String,
+        onCompleted: ((unlocked: Boolean) -> Unit)? = null
+    ) {
+        if (_uiState.value.isUnlocked || _uiState.value.isVerifyingPin) {
+            onCompleted?.invoke(false)
+            return
+        }
         val manager = pinSecurityManager
         if (manager == null) {
-            onAuthenticationFailed("Custom vault PIN manager is unavailable.")
+            if (_uiState.value.isCalculatorDisguiseEnabled) {
+                _uiState.update { it.copy(isUnlocked = false, errorMessage = null) }
+            } else {
+                onAuthenticationFailed("Custom vault PIN manager is unavailable.")
+            }
+            onCompleted?.invoke(false)
             return
         }
 
@@ -307,31 +349,44 @@ class VaultViewModel(
                             openPinSettings = false,
                             isDecoySession = result.mode == PinUnlockMode.VALID_DECOY
                         )
+                        onCompleted?.invoke(true)
                     }
                     is PinVerificationResult.InvalidFormat -> {
-                        onAuthenticationFailed(result.reason)
+                        if (_uiState.value.isCalculatorDisguiseEnabled) {
+                            _uiState.update { it.copy(isUnlocked = false, errorMessage = null) }
+                        } else {
+                            onAuthenticationFailed(result.reason)
+                        }
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.Incorrect -> {
-                        _uiState.update {
-                            it.copy(
-                                isUnlocked = false,
-                                pinFailedAttempts = result.failedAttempts,
-                                pinCooldownRemainingSeconds = 0,
-                                errorMessage = "Incorrect PIN. ${result.remainingAttempts} attempt${if (result.remainingAttempts == 1) "" else "s"} remaining before cooldown."
-                            )
+                        val errorText = if (_uiState.value.isCalculatorDisguiseEnabled) {
+                            null
+                        } else {
+                            "Incorrect PIN. ${result.remainingAttempts} attempt${if (result.remainingAttempts == 1) "" else "s"} remaining before cooldown."
                         }
+                        recordFailedAttemptAndMaybeQueueSnap(
+                            consecutiveFailures = result.failedAttempts,
+                            triggeredLockout = false,
+                            cooldownSeconds = 0,
+                            errorMessage = errorText
+                        )
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.CooldownActive -> {
                         val seconds = millisToWholeSeconds(result.remainingMillis)
-                        _uiState.update {
-                            it.copy(
-                                isUnlocked = false,
-                                pinFailedAttempts = result.failedAttempts,
-                                pinCooldownRemainingSeconds = seconds,
-                                errorMessage = cooldownMessage(seconds)
-                            )
+                        val errorText = if (_uiState.value.isCalculatorDisguiseEnabled) {
+                            null
+                        } else {
+                            cooldownMessage(seconds)
                         }
-                        startCooldownTicker()
+                        recordFailedAttemptAndMaybeQueueSnap(
+                            consecutiveFailures = result.failedAttempts,
+                            triggeredLockout = true,
+                            cooldownSeconds = seconds,
+                            errorMessage = errorText
+                        )
+                        onCompleted?.invoke(false)
                     }
                     is PinVerificationResult.NotConfigured -> {
                         _uiState.update {
@@ -341,22 +396,29 @@ class VaultViewModel(
                                 isPinEntryMode = false,
                                 pinFailedAttempts = 0,
                                 pinCooldownRemainingSeconds = 0,
-                                errorMessage = "Vault PIN is not configured."
+                                errorMessage = if (it.isCalculatorDisguiseEnabled) null else "Vault PIN is not configured."
                             )
                         }
+                        onCompleted?.invoke(false)
                     }
                 }
             } catch (e: CancellationException) {
                 _uiState.update { it.copy(enteredPin = "", isVerifyingPin = false) }
+                onCompleted?.invoke(false)
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         enteredPin = "",
                         isVerifyingPin = false,
-                        errorMessage = t.message ?: "Failed to verify vault PIN."
+                        errorMessage = if (it.isCalculatorDisguiseEnabled) {
+                            null
+                        } else {
+                            t.message ?: "Failed to verify vault PIN."
+                        }
                     )
                 }
+                onCompleted?.invoke(false)
             }
         }
     }
@@ -437,11 +499,15 @@ class VaultViewModel(
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 manager.clearPin()
+                if (launcherDisguiseManager?.isCalculatorDisguiseEnabled() == true) {
+                    launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
+                }
             }
             _uiState.update {
                 it.copy(
                     isPinConfigured = false,
                     isDecoyPinConfigured = false,
+                    isCalculatorDisguiseEnabled = false,
                     isPinEntryMode = false,
                     enteredPin = "",
                     pinFailedAttempts = 0,
@@ -555,6 +621,150 @@ class VaultViewModel(
     }
 
     /**
+     * Toggles live window `FLAG_SECURE` screen protection. Allowed only when unlocked in the
+     * primary vault (`!isDecoySession`).
+     */
+    fun setScreenProtectionEnabled(enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        repository.setScreenProtectionEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isScreenProtectionEnabled = enabled,
+                statusMessage = if (enabled) {
+                    "Screen protection (FLAG_SECURE) enabled."
+                } else {
+                    "Screen protection off for live presentation."
+                }
+            )
+        }
+    }
+
+    /**
+     * Toggles Calculator launcher & lock-screen disguise. Allowed only when unlocked in the
+     * primary vault (`!isDecoySession`) with a primary PIN already configured.
+     */
+    fun setCalculatorDisguiseEnabled(enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        if (!state.isPinConfigured) {
+            _uiState.update {
+                it.copy(errorMessage = "Configure a Vault PIN before enabling Calculator Disguise.")
+            }
+            return
+        }
+        val manager = launcherDisguiseManager
+        if (manager == null) {
+            _uiState.update {
+                it.copy(errorMessage = "Calculator disguise manager is unavailable.")
+            }
+            return
+        }
+        manager.setCalculatorDisguiseEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isCalculatorDisguiseEnabled = enabled,
+                errorMessage = null,
+                statusMessage = if (enabled) {
+                    "Calculator disguise enabled. Enter PIN and tap = to unlock."
+                } else {
+                    "Calculator disguise disabled. Vault launcher restored."
+                }
+            )
+        }
+    }
+
+    /**
+     * Enables or disables automatic silent front-camera capture after every 3 consecutive failed
+     * PIN attempts. Allowed only when unlocked in the primary vault (`!isDecoySession`).
+     */
+    fun setIntruderSnapEnabled(enabled: Boolean) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        repository.setIntruderSnapEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                isIntruderSnapEnabled = enabled,
+                statusMessage = if (enabled) {
+                    "Intruder selfie enabled (captures after 3 failed PINs)."
+                } else {
+                    "Intruder selfie disabled."
+                }
+            )
+        }
+    }
+
+    /**
+     * Clears [VaultUiState.pendingIntruderCaptureLogId] after the Activity dispatches or skips capture.
+     */
+    fun consumePendingIntruderCapture() {
+        _uiState.update { it.copy(pendingIntruderCaptureLogId = null) }
+    }
+
+    /**
+     * Encrypts captured intruder JPEG bytes directly into the primary vault (`isDecoy = false`) and
+     * links the resulting file ID to [logId], degrading silently if storage fails.
+     */
+    fun onIntruderPhotoCaptured(logId: Long, jpegBytes: ByteArray) {
+        _uiState.update { state ->
+            if (state.pendingIntruderCaptureLogId == logId) {
+                state.copy(pendingIntruderCaptureLogId = null)
+            } else {
+                state
+            }
+        }
+        viewModelScope.launch {
+            try {
+                repository.attachIntruderPhotoToLog(logId, jpegBytes)
+            } catch (e: CancellationException) {
+                jpegBytes.fill(0)
+                throw e
+            } catch (_: Throwable) {
+                jpegBytes.fill(0)
+            }
+        }
+    }
+
+    /**
+     * Deletes all recorded entries from the break-in audit log while keeping captured vault files
+     * untouched. Allowed only when unlocked in primary mode (`!isDecoySession`).
+     */
+    fun clearBreakInLogs() {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        viewModelScope.launch {
+            repository.clearBreakInLogs()
+            _uiState.update {
+                it.copy(statusMessage = "Break-in audit log cleared.")
+            }
+        }
+    }
+
+    /**
+     * Opens a primary-vault intruder snap in the zero-leak in-app viewer, or displays a clear
+     * status message if the file was already deleted. Allowed only in primary unlocked mode.
+     */
+    fun openBreakInSnap(vaultFileId: String) {
+        val state = _uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        if (state.files.any { it.id == vaultFileId }) {
+            requestOpenDocument(vaultFileId)
+            return
+        }
+        viewModelScope.launch {
+            val existing = repository.getVaultFilesSnapshot(isDecoy = false)
+                .firstOrNull { it.id == vaultFileId }
+            if (existing != null) {
+                requestOpenDocument(existing.id)
+            } else {
+                _uiState.update {
+                    it.copy(statusMessage = "Intruder snapshot file was already deleted from vault.")
+                }
+            }
+        }
+    }
+
+    /**
      * Clears [VaultUiState.openPinSettingsRequested] once the UI opens the PIN security dialog.
      */
     fun consumeOpenPinSettingsRequest() {
@@ -598,7 +808,10 @@ class VaultViewModel(
                 pendingRestoreDocument = null,
                 pendingBackupExportFileName = null,
                 pendingBackupImportPicker = false,
-                pendingBackupImportUri = null
+                pendingBackupImportUri = null,
+                pendingIntruderCaptureLogId = null,
+                showPrivateCamera = false,
+                isCapturingPrivatePhoto = false
             )
         }
         previousViewer?.dispose()
@@ -667,7 +880,9 @@ class VaultViewModel(
                 }
                 val seconds = millisToWholeSeconds(remainingMs)
                 _uiState.update { state ->
-                    val updatedError = if (state.isPinEntryMode || state.errorMessage?.startsWith("Too many incorrect PIN attempts") == true) {
+                    val updatedError = if (!state.isCalculatorDisguiseEnabled &&
+                        (state.isPinEntryMode || state.errorMessage?.startsWith("Too many incorrect PIN attempts") == true)
+                    ) {
                         cooldownMessage(seconds)
                     } else {
                         state.errorMessage
@@ -1592,10 +1807,149 @@ class VaultViewModel(
     }
 
     /**
+     * Opens the in-app zero-gallery Private Camera overlay if the vault is currently unlocked.
+     */
+    fun openPrivateCamera() {
+        if (!_uiState.value.isUnlocked) return
+        _uiState.update {
+            it.copy(
+                showPrivateCamera = true,
+                isCapturingPrivatePhoto = false,
+                errorMessage = null
+            )
+        }
+    }
+
+    /**
+     * Closes the in-app zero-gallery Private Camera overlay cleanly.
+     */
+    fun closePrivateCamera() {
+        _uiState.update {
+            it.copy(
+                showPrivateCamera = false,
+                isCapturingPrivatePhoto = false
+            )
+        }
+    }
+
+    /**
+     * Encrypts [jpegBytes] directly into `filesDir/vault_blobs` without writing plaintext files
+     * to `cacheDir` or external storage, inheriting any active non-special folder filter and
+     * isolating primary vs decoy captures. Zeroes [jpegBytes] in `finally`.
+     */
+    fun saveCapturedPrivatePhoto(jpegBytes: ByteArray) {
+        val state = _uiState.value
+        if (!state.isUnlocked) {
+            jpegBytes.fill(0)
+            _uiState.update {
+                it.copy(
+                    showPrivateCamera = false,
+                    isCapturingPrivatePhoto = false,
+                    errorMessage = "Vault is locked. Authenticate before capturing private photos."
+                )
+            }
+            return
+        }
+        if (jpegBytes.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    isCapturingPrivatePhoto = false,
+                    errorMessage = "Captured photo frame was empty."
+                )
+            }
+            return
+        }
+
+        val inheritedFolder = state.selectedFolder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+        val isDecoySession = state.isDecoySession
+        val fileName = PrivateCameraCapture.createTimestampedFileName()
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isCapturingPrivatePhoto = true,
+                    errorMessage = null,
+                    statusMessage = null
+                )
+            }
+            try {
+                val saved = repository.importDecryptedBytes(
+                    originalName = fileName,
+                    mimeType = PrivateCameraCapture.JPEG_MIME_TYPE,
+                    payload = jpegBytes,
+                    folderName = inheritedFolder,
+                    isNote = false,
+                    isDecoy = isDecoySession
+                )
+                _uiState.update {
+                    it.copy(
+                        showPrivateCamera = false,
+                        isCapturingPrivatePhoto = false,
+                        statusMessage = "Captured and encrypted \"${saved.originalName}\" in vault."
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isCapturingPrivatePhoto = false) }
+                throw e
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isCapturingPrivatePhoto = false,
+                        errorMessage = t.message ?: "Failed to encrypt captured photo."
+                    )
+                }
+            } finally {
+                jpegBytes.fill(0)
+            }
+        }
+    }
+
+    /**
      * Surfaces an external viewer dispatch error cleanly in UI state.
      */
     fun reportViewerError(message: String) {
         reportError(message)
+    }
+
+    private suspend fun recordFailedAttemptAndMaybeQueueSnap(
+        consecutiveFailures: Int,
+        triggeredLockout: Boolean,
+        cooldownSeconds: Int,
+        errorMessage: String?
+    ) {
+        val recordedLogId = try {
+            repository.recordFailedPinAttempt(
+                consecutiveFailures = consecutiveFailures,
+                triggeredLockout = triggeredLockout
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        val shouldCaptureSnap = recordedLogId != null &&
+            _uiState.value.isIntruderSnapEnabled &&
+            consecutiveFailures >= INTRUDER_SNAP_FAILURE_INTERVAL &&
+            consecutiveFailures % INTRUDER_SNAP_FAILURE_INTERVAL == 0
+
+        _uiState.update { state ->
+            state.copy(
+                isUnlocked = false,
+                pinFailedAttempts = consecutiveFailures,
+                pinCooldownRemainingSeconds = cooldownSeconds,
+                errorMessage = errorMessage,
+                pendingIntruderCaptureLogId = if (shouldCaptureSnap) {
+                    recordedLogId
+                } else {
+                    state.pendingIntruderCaptureLogId
+                }
+            )
+        }
+        if (cooldownSeconds > 0) {
+            startCooldownTicker()
+        }
     }
 
     private fun millisToWholeSeconds(millis: Long): Int {
@@ -1608,6 +1962,7 @@ class VaultViewModel(
 
     companion object {
         const val MIN_BACKUP_PASSPHRASE_LENGTH = 6
+        const val INTRUDER_SNAP_FAILURE_INTERVAL = 3
         const val MANUAL_DELETE_STATUS =
             "Encrypted in vault. Original file could not be removed automatically — delete it manually if desired."
 
@@ -1616,7 +1971,8 @@ class VaultViewModel(
             biometricAuthManager: BiometricAuthManager = BiometricAuthManager(),
             pinSecurityManager: PinSecurityManager? = null,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-            backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher)
+            backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
+            launcherDisguiseManager: LauncherDisguiseManager? = null
         ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -1629,7 +1985,8 @@ class VaultViewModel(
                         biometricAuthManager = biometricAuthManager,
                         pinSecurityManager = pinSecurityManager,
                         ioDispatcher = ioDispatcher,
-                        backupManager = backupManager
+                        backupManager = backupManager,
+                        launcherDisguiseManager = launcherDisguiseManager
                     ) as T
                 }
             }

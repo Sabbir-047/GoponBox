@@ -354,5 +354,93 @@ class VaultDatabaseTest {
             context.deleteDatabase(v4DbName)
         }
     }
+
+    @Test
+    fun migration5To6PreservesFilesAndFoldersAndCreatesBreakInLogsTable() = runTest {
+        val v5DbName = "migration_test_v5_vault.db"
+        context.deleteDatabase(v5DbName)
+        val v5File = context.getDatabasePath(v5DbName)
+        v5File.parentFile?.mkdirs()
+
+        SQLiteDatabase.openOrCreateDatabase(v5File, null).use { sqlDb ->
+            sqlDb.execSQL(
+                """
+                CREATE TABLE vault_files (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    originalName TEXT NOT NULL,
+                    mimeType TEXT NOT NULL,
+                    encryptedFileName TEXT NOT NULL,
+                    fileSizeBytes INTEGER NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    sourceUri TEXT DEFAULT NULL,
+                    folderName TEXT DEFAULT NULL,
+                    isNote INTEGER NOT NULL DEFAULT 0,
+                    isDecoy INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+            sqlDb.execSQL(
+                "CREATE TABLE vault_folders (name TEXT NOT NULL PRIMARY KEY, createdAt INTEGER NOT NULL)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_folders (name, createdAt) VALUES ('Archive', 1700000500000)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_files (id, originalName, mimeType, encryptedFileName, fileSizeBytes, createdAt, sourceUri, folderName, isNote, isDecoy) " +
+                    "VALUES ('v5-real', 'Contract.pdf', 'application/pdf', 'v5-real.dat', 1024, 1700000500000, NULL, 'Archive', 0, 0)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_files (id, originalName, mimeType, encryptedFileName, fileSizeBytes, createdAt, sourceUri, folderName, isNote, isDecoy) " +
+                    "VALUES ('v5-decoy', 'Notes.txt', 'text/plain', 'v5-decoy.dat', 64, 1700000505000, NULL, 'Misc', 1, 1)"
+            )
+            sqlDb.version = 5
+        }
+
+        val migratedFromV5 = Room.databaseBuilder(context, VaultDatabase::class.java, v5DbName)
+            .addMigrations(*VaultDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val migratedDao = migratedFromV5.vaultDao()
+            val realRow = migratedDao.getFileById("v5-real")
+            val decoyRow = migratedDao.getFileById("v5-decoy")
+            assertNotNull(realRow)
+            assertNotNull(decoyRow)
+            assertFalse(realRow?.isDecoy ?: true)
+            assertTrue(decoyRow?.isDecoy ?: false)
+            assertEquals(listOf("Archive"), migratedDao.observeFolderNames(isDecoy = false).first())
+
+            val log1Id = migratedDao.insertBreakInLog(
+                BreakInLogEntity(
+                    timestamp = 1700000600000L,
+                    consecutiveFailures = 1,
+                    triggeredLockout = false
+                )
+            )
+            val log3Id = migratedDao.insertBreakInLog(
+                BreakInLogEntity(
+                    timestamp = 1700000700000L,
+                    consecutiveFailures = 3,
+                    triggeredLockout = false
+                )
+            )
+            assertTrue(log1Id > 0L)
+            assertTrue(log3Id > log1Id)
+
+            migratedDao.updateBreakInLogVaultFileId(log3Id, "snap-doc-3")
+            val logs = migratedDao.observeBreakInLogs().first()
+            assertEquals(2, logs.size)
+            assertEquals(log3Id, logs[0].id)
+            assertEquals("snap-doc-3", logs[0].vaultFileId)
+            assertEquals(log1Id, logs[1].id)
+            assertNull(logs[1].vaultFileId)
+
+            migratedDao.clearBreakInLogs()
+            assertTrue(migratedDao.observeBreakInLogs().first().isEmpty())
+        } finally {
+            migratedFromV5.close()
+            context.deleteDatabase(v5DbName)
+        }
+    }
 }
 

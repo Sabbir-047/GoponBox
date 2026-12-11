@@ -1,6 +1,7 @@
 package com.cactus.goponbox.ui
 
 import android.net.Uri
+import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
 import java.util.Locale
@@ -25,6 +26,11 @@ data class VaultUiState(
     val isDecoyPinConfigured: Boolean = false,
     val isDecoySession: Boolean = false,
     val isPanicLockEnabled: Boolean = true,
+    val isScreenProtectionEnabled: Boolean = true,
+    val isCalculatorDisguiseEnabled: Boolean = false,
+    val isIntruderSnapEnabled: Boolean = false,
+    val breakInLogs: List<BreakInLogEntity> = emptyList(),
+    val pendingIntruderCaptureLogId: Long? = null,
     val isPinEntryMode: Boolean = false,
     val enteredPin: String = "",
     val pinFailedAttempts: Int = 0,
@@ -52,7 +58,9 @@ data class VaultUiState(
     val isRestoringBackup: Boolean = false,
     val pendingBackupExportFileName: String? = null,
     val pendingBackupImportPicker: Boolean = false,
-    val pendingBackupImportUri: Uri? = null
+    val pendingBackupImportUri: Uri? = null,
+    val showPrivateCamera: Boolean = false,
+    val isCapturingPrivatePhoto: Boolean = false
 ) {
     /**
      * Sorted distinct folder labels across persisted empty folders and vault items.

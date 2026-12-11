@@ -16,6 +16,7 @@ import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -24,6 +25,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -55,6 +57,7 @@ class VaultViewModelTest {
     private lateinit var database: VaultDatabase
     private lateinit var repository: VaultRepository
     private lateinit var pinSecurityManager: PinSecurityManager
+    private lateinit var launcherDisguiseManager: LauncherDisguiseManager
     private lateinit var viewModelStore: ViewModelStore
     private lateinit var viewModel: VaultViewModel
     private lateinit var vaultBlobsDir: File
@@ -101,12 +104,17 @@ class VaultViewModelTest {
         )
 
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         fakeNowMs = 2_000_000L
         pinSecurityManager = PinSecurityManager(
             context = context,
             keystoreManager = keystoreManager,
             clockMs = { fakeNowMs }
         )
+        launcherDisguiseManager = LauncherDisguiseManager(context)
 
         viewModelStore = ViewModelStore()
         viewModel = ViewModelProvider(
@@ -115,7 +123,8 @@ class VaultViewModelTest {
                 repository = repository,
                 biometricAuthManager = BiometricAuthManager(),
                 pinSecurityManager = pinSecurityManager,
-                ioDispatcher = testDispatcher
+                ioDispatcher = testDispatcher,
+                launcherDisguiseManager = launcherDisguiseManager
             )
         )[VaultViewModel::class.java]
     }
@@ -138,6 +147,13 @@ class VaultViewModelTest {
             viewerEphemeralDir.deleteRecursively()
         }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        if (::launcherDisguiseManager.isInitialized) {
+            launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
+        }
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         TestDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -635,6 +651,264 @@ class VaultViewModelTest {
         assertFalse(viewModel.uiState.value.isDecoySession)
         assertEquals(listOf("Primary Secret"), viewModel.uiState.value.files.map { it.originalName })
         assertEquals(listOf("Private"), viewModel.uiState.value.availableFolders)
+    }
+
+    @Test
+    fun screenProtectionAndCalculatorDisguiseEnforceAuthDecoyAndCooldownBoundaries() {
+        assertTrue(viewModel.uiState.value.isScreenProtectionEnabled)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Locked: toggling screen protection or calculator disguise is ignored cleanly.
+        viewModel.setScreenProtectionEnabled(false)
+        assertTrue(viewModel.uiState.value.isScreenProtectionEnabled)
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Unlocked without PIN: Calculator disguise rejects activation; screen protection works.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setScreenProtectionEnabled(false)
+        assertFalse(viewModel.uiState.value.isScreenProtectionEnabled)
+
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+
+        // Configure Primary & Decoy PIN, then enable Calculator disguise.
+        viewModel.setVaultPin("2468", "2468")
+        viewModel.setDecoyPin("1357", "1357")
+        viewModel.setCalculatorDisguiseEnabled(true)
+        assertTrue(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Persists cleanly into a freshly initialized ViewModel.
+        val secondaryStore = ViewModelStore()
+        try {
+            val reloadedVm = ViewModelProvider(
+                secondaryStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher,
+                    launcherDisguiseManager = launcherDisguiseManager
+                )
+            )[VaultViewModel::class.java]
+            assertFalse(reloadedVm.uiState.value.isScreenProtectionEnabled)
+            assertTrue(reloadedVm.uiState.value.isCalculatorDisguiseEnabled)
+        } finally {
+            secondaryStore.clear()
+        }
+
+        // Wrong PIN submissions during disguise respect cooldown without surfacing vault error UI.
+        viewModel.lockVault()
+        repeat(5) { attempt ->
+            var callbackUnlocked: Boolean? = null
+            viewModel.submitPin("999$attempt") { unlocked ->
+                callbackUnlocked = unlocked
+            }
+            assertEquals(false, callbackUnlocked)
+            assertFalse(viewModel.uiState.value.isUnlocked)
+            assertNull("Calculator disguise must not expose lock errors", viewModel.uiState.value.errorMessage)
+        }
+        assertTrue(viewModel.uiState.value.pinCooldownRemainingSeconds > 0)
+
+        // Even valid PIN is blocked silently during active cooldown.
+        var blockedResult: Boolean? = null
+        viewModel.submitPin("2468") { unlocked -> blockedResult = unlocked }
+        assertEquals(false, blockedResult)
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // After cooldown elapses, Primary and Decoy PINs unlock via submitPin.
+        fakeNowMs += 31_000L
+        var decoyUnlocked: Boolean? = null
+        viewModel.submitPin("1357") { unlocked -> decoyUnlocked = unlocked }
+        assertEquals(true, decoyUnlocked)
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+
+        // Decoy session must NOT alter Screen Protection or Calculator Disguise.
+        viewModel.setScreenProtectionEnabled(true)
+        assertFalse(viewModel.uiState.value.isScreenProtectionEnabled)
+        viewModel.setCalculatorDisguiseEnabled(false)
+        assertTrue(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+
+        // Unlock Primary -> removing Primary PIN disables Calculator Disguise automatically.
+        viewModel.lockVault()
+        var primaryUnlocked: Boolean? = null
+        viewModel.submitPin("2468") { unlocked -> primaryUnlocked = unlocked }
+        assertEquals(true, primaryUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+
+        viewModel.removeVaultPin()
+        assertFalse(viewModel.uiState.value.isPinConfigured)
+        assertFalse(viewModel.uiState.value.isCalculatorDisguiseEnabled)
+        assertFalse(launcherDisguiseManager.isCalculatorDisguiseEnabled())
+    }
+
+    @Test
+    fun privateCameraCaptureEncryptsInMemoryInheritsFolderIsolatesDecoyAndClearsCacheAndState() = runTest {
+        val sampleJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 10, 20, 30, 0xFF.toByte(), 0xD9.toByte())
+
+        // Locked: cannot open camera or save photo.
+        viewModel.openPrivateCamera()
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        val lockedPayload = sampleJpeg.copyOf()
+        viewModel.saveCapturedPrivatePhoto(lockedPayload)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+        assertTrue(lockedPayload.all { it == 0.toByte() })
+        assertTrue(repository.getVaultFilesSnapshot(isDecoy = false).isEmpty())
+
+        // Unlock primary vault and select special Notes filter token -> must NOT become folder name.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1122", "1122")
+        viewModel.setDecoyPin("8899", "8899")
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+
+        val transientBytes = sampleJpeg.copyOf()
+        viewModel.saveCapturedPrivatePhoto(transientBytes)
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        assertFalse(viewModel.uiState.value.isCapturingPrivatePhoto)
+        assertTrue("Transient captured JPEG array must be zeroed in finally", transientBytes.all { it == 0.toByte() })
+
+        val primaryDocs = repository.getVaultFilesSnapshot(isDecoy = false)
+        assertEquals(1, primaryDocs.size)
+        val photo1 = primaryDocs.first()
+        assertTrue(Regex("""^Private_Photo_\d{8}_\d{6}\.jpg$""").matches(photo1.originalName))
+        assertEquals("image/jpeg", photo1.mimeType)
+        assertNull("Special __NOTES__ token must not become a folder name", photo1.folderName)
+        assertFalse(photo1.isNote)
+        assertArrayEquals(sampleJpeg, repository.decryptDocumentBytes(photo1.id))
+        assertTrue(File(vaultBlobsDir, photo1.encryptedFileName).exists())
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+        assertFalse(context.cacheDir.walkTopDown().any { it.isFile && it.extension.equals("jpg", ignoreCase = true) })
+
+        // Create and select folder -> captured photo inherits active folder.
+        viewModel.createFolder("Passports")
+        viewModel.selectFolderFilter("Passports")
+        viewModel.saveCapturedPrivatePhoto(sampleJpeg.copyOf())
+        val folderPhoto = repository.getVaultFilesSnapshot(isDecoy = false).first { it.id != photo1.id }
+        assertEquals("Passports", folderPhoto.folderName)
+
+        // lockVault immediately dismisses an active private camera overlay.
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+        viewModel.lockVault()
+        assertFalse(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.showPrivateCamera)
+        assertFalse(viewModel.uiState.value.isCapturingPrivatePhoto)
+
+        // Decoy session capture stays isolated under isDecoy = true.
+        viewModel.unlockWithPin("8899")
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        viewModel.openPrivateCamera()
+        assertTrue(viewModel.uiState.value.showPrivateCamera)
+        val decoyBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 77, 88, 0xFF.toByte(), 0xD9.toByte())
+        viewModel.saveCapturedPrivatePhoto(decoyBytes.copyOf())
+        val decoyDocs = repository.getVaultFilesSnapshot(isDecoy = true)
+        assertEquals(1, decoyDocs.size)
+        assertArrayEquals(decoyBytes, repository.decryptDocumentBytes(decoyDocs.first().id))
+        assertEquals(2, repository.getVaultFilesSnapshot(isDecoy = false).size)
+    }
+
+    @Test
+    fun breakInAuditLogAndIntruderSnapHandleStandardAndCalculatorPinsAndDecoyIsolation() = runTest {
+        assertFalse(viewModel.uiState.value.isIntruderSnapEnabled)
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+
+        // Locked: cannot toggle Intruder Selfie or clear logs.
+        viewModel.setIntruderSnapEnabled(true)
+        assertFalse(viewModel.uiState.value.isIntruderSnapEnabled)
+
+        // Unlock primary -> configure Primary & Decoy PIN + enable Intruder Selfie.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("2468", "2468")
+        viewModel.setDecoyPin("1357", "1357")
+        viewModel.setIntruderSnapEnabled(true)
+        assertTrue(viewModel.uiState.value.isIntruderSnapEnabled)
+
+        // Lock and fail 3 times via standard PIN keypad path -> triggers capture at 3rd failure.
+        viewModel.lockVault()
+        viewModel.togglePinEntryMode(true)
+        "0001".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        "0002".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        "0003".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        val thirdLogId = viewModel.uiState.value.pendingIntruderCaptureLogId
+        assertNotNull("3rd consecutive failed PIN must queue intruder capture", thirdLogId)
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+
+        // Attach JPEG bytes captured for log #3 -> stored only in primary vault & zeroed.
+        val snapJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 11, 22, 33, 0xFF.toByte(), 0xD9.toByte())
+        val mutableSnap = snapJpeg.copyOf()
+        viewModel.onIntruderPhotoCaptured(thirdLogId!!, mutableSnap)
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+        assertTrue(mutableSnap.all { it == 0.toByte() })
+
+        // Failures 4 and 5 -> 5th triggers cooldown lockout flag in audit log.
+        viewModel.unlockWithPin("0004")
+        viewModel.unlockWithPin("0005")
+        val logsSnapshot = repository.observeBreakInLogs().first()
+        assertEquals(5, logsSnapshot.size)
+        assertTrue(logsSnapshot.first().triggeredLockout)
+        val linkedSnapId = logsSnapshot.first { it.id == thirdLogId }.vaultFileId
+        assertNotNull(linkedSnapId)
+
+        // Advance clock past cooldown, unlock DECOY session -> audit logs & toggles stay completely hidden/blocked.
+        fakeNowMs += 31_000L
+        viewModel.submitPin("1357")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue("Decoy session must not expose primary break-in logs", viewModel.uiState.value.breakInLogs.isEmpty())
+        assertTrue("Decoy session must not list primary intruder snap file", viewModel.uiState.value.files.isEmpty())
+        viewModel.setIntruderSnapEnabled(false)
+        assertTrue(viewModel.uiState.value.isIntruderSnapEnabled)
+        viewModel.clearBreakInLogs()
+        assertEquals(5, repository.observeBreakInLogs().first().size)
+        viewModel.openBreakInSnap(linkedSnapId!!)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+
+        // Unlock Primary via Calculator Disguise mode -> another 3 failed submitPin attempts trigger another snap cleanly.
+        viewModel.lockVault()
+        viewModel.submitPin("2468")
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        viewModel.setCalculatorDisguiseEnabled(true)
+        viewModel.lockVault()
+
+        viewModel.submitPin("9001")
+        viewModel.submitPin("9002")
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+        viewModel.submitPin("9003")
+        assertNotNull("Calculator disguise failed PINs must share break-in & snap pipeline", viewModel.uiState.value.pendingIntruderCaptureLogId)
+        assertNull(viewModel.uiState.value.errorMessage)
+        viewModel.consumePendingIntruderCapture()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        // Unlock Primary again -> break-in logs visible, View Snap opens zero-leak viewer, missing snap shows clear status.
+        viewModel.submitPin("2468")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertEquals(8, viewModel.uiState.value.breakInLogs.size)
+
+        viewModel.openBreakInSnap(linkedSnapId)
+        assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+        viewModel.closeDocumentViewer()
+
+        viewModel.deleteDocument(linkedSnapId)
+        viewModel.openBreakInSnap(linkedSnapId)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertNotNull(viewModel.uiState.value.statusMessage)
+
+        viewModel.clearBreakInLogs()
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+        viewModel.setCalculatorDisguiseEnabled(false)
     }
 
     class TestDocumentProvider : ContentProvider() {

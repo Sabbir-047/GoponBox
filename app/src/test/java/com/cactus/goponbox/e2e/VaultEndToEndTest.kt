@@ -3,6 +3,7 @@ package com.cactus.goponbox.e2e
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -31,7 +32,9 @@ import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
+import com.cactus.goponbox.security.IntruderSnapCapturer
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.VaultBackupManager
 import com.cactus.goponbox.ui.VaultUiState
@@ -125,6 +128,10 @@ class VaultEndToEndTest {
         )
 
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         fakeNowMs = 3_000_000L
         pinSecurityManager = PinSecurityManager(
             context = context,
@@ -162,6 +169,10 @@ class VaultEndToEndTest {
             viewerEphemeralDir.deleteRecursively()
         }
         File(context.filesDir, PinSecurityManager.PIN_STATE_FILE_NAME).delete()
+        context.getSharedPreferences("goponbox_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
         E2eDocumentProvider.clearEntries()
         Dispatchers.resetMain()
     }
@@ -1141,6 +1152,338 @@ class VaultEndToEndTest {
             controller2.pause().stop().destroy()
         } finally {
             decoyBackupFile.delete()
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun screenProtectionFlagAndCalculatorDisguiseEndToEnd() = runTest(testDispatcher) {
+        val launcherDisguiseManager = LauncherDisguiseManager(context)
+        val pm = context.packageManager
+        val mainComponent = ComponentName(context, MainActivity::class.java)
+        val vaultAlias = ComponentName(context, "${context.packageName}${LauncherDisguiseManager.VAULT_LAUNCHER_ALIAS}")
+        val calcAlias = ComponentName(context, "${context.packageName}${LauncherDisguiseManager.CALCULATOR_LAUNCHER_ALIAS}")
+
+        assertNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator))
+        assertNotNull(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator_round))
+        assertTrue(ContextCompat.getDrawable(context, R.mipmap.ic_launcher_calculator) is AdaptiveIconDrawable)
+
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher,
+            launcherDisguiseManager = launcherDisguiseManager
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            // 1. FLAG_SECURE is active initially on startup.
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 2. Locked mutations cannot disable FLAG_SECURE.
+            activityViewModel.setScreenProtectionEnabled(false)
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 3. Unlock Primary -> disable FLAG_SECURE live, then re-enable it live.
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.setScreenProtectionEnabled(false)
+            assertFalse(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            activityViewModel.setScreenProtectionEnabled(true)
+            assertTrue(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 4. Configure Primary & Decoy PINs, then activate Calculator Disguise.
+            activityViewModel.setVaultPin("2468", "2468")
+            activityViewModel.setDecoyPin("1357", "1357")
+            activityViewModel.setCalculatorDisguiseEnabled(true)
+
+            assertTrue(activityViewModel.uiState.value.isCalculatorDisguiseEnabled)
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(calcAlias))
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(vaultAlias))
+            assertNotEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(mainComponent))
+
+            // 5. Lock vault & restart MainActivity -> Calculator disguise stays active.
+            activityViewModel.lockVault()
+            controller.pause().stop().destroy()
+
+            val controller2 = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity2 = controller2.get()
+            val vm2 = activity2.viewModel
+            assertTrue(vm2.uiState.value.isCalculatorDisguiseEnabled)
+            assertFalse(vm2.uiState.value.isUnlocked)
+            assertNotEquals(0, activity2.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // Invalid digit sequence returns false cleanly without leaking vault lock errors.
+            var wrongUnlocked: Boolean? = null
+            vm2.submitPin("9999") { wrongUnlocked = it }
+            assertEquals(false, wrongUnlocked)
+            assertFalse(vm2.uiState.value.isUnlocked)
+            assertNull(vm2.uiState.value.errorMessage)
+
+            // Decoy PIN unlocks into Decoy session; Decoy session cannot disable FLAG_SECURE or disguise.
+            var decoyUnlocked: Boolean? = null
+            vm2.submitPin("1357") { decoyUnlocked = it }
+            assertEquals(true, decoyUnlocked)
+            assertTrue(vm2.uiState.value.isUnlocked)
+            assertTrue(vm2.uiState.value.isDecoySession)
+
+            vm2.setScreenProtectionEnabled(false)
+            assertTrue(vm2.uiState.value.isScreenProtectionEnabled)
+            assertNotEquals(0, activity2.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            vm2.setCalculatorDisguiseEnabled(false)
+            assertTrue(vm2.uiState.value.isCalculatorDisguiseEnabled)
+
+            // Lock and unlock Primary PIN via submitPin -> can restore standard launcher icon cleanly.
+            vm2.lockVault()
+            var primaryUnlocked: Boolean? = null
+            vm2.submitPin("2468") { primaryUnlocked = it }
+            assertEquals(true, primaryUnlocked)
+            assertTrue(vm2.uiState.value.isUnlocked)
+            assertFalse(vm2.uiState.value.isDecoySession)
+
+            vm2.setCalculatorDisguiseEnabled(false)
+            assertFalse(vm2.uiState.value.isCalculatorDisguiseEnabled)
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_ENABLED, pm.getComponentEnabledSetting(vaultAlias))
+            assertEquals(PackageManager.COMPONENT_ENABLED_STATE_DISABLED, pm.getComponentEnabledSetting(calcAlias))
+
+            controller2.pause().stop().destroy()
+        } finally {
+            launcherDisguiseManager.setCalculatorDisguiseEnabled(false)
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun zeroGalleryPrivateCameraPermissionGuardAndEndToEndFlow() = runTest(testDispatcher) {
+        val packageInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        assertTrue(
+            "AndroidManifest must declare CAMERA permission",
+            packageInfo.requestedPermissions?.contains(Manifest.permission.CAMERA) == true
+        )
+
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+            val app = activity.application
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            // 1. Permission denied flow: permission prompt keeps vault unlocked across onStop().
+            Shadows.shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+            activity.requestOpenPrivateCamera()
+            val deniedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("RequestPermission launcher must start permission activity", deniedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.pause().stop()
+            assertTrue("Vault must remain unlocked during system camera permission dialog", activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            val deniedResult = Intent().apply {
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES",
+                    arrayOf(Manifest.permission.CAMERA)
+                )
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS",
+                    intArrayOf(PackageManager.PERMISSION_DENIED)
+                )
+            }
+            Shadows.shadowOf(activity).receiveResult(deniedReq.intent, Activity.RESULT_OK, deniedResult)
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+
+            // 2. Permission granted via dialog callback opens Private Camera without writing temp files.
+            activity.requestOpenPrivateCamera()
+            val grantedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull("Second RequestPermission launch must dispatch cleanly", grantedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            controller.pause().stop()
+            assertTrue(activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            val grantedResult = Intent().apply {
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES",
+                    arrayOf(Manifest.permission.CAMERA)
+                )
+                putExtra(
+                    "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS",
+                    intArrayOf(PackageManager.PERMISSION_GRANTED)
+                )
+            }
+            Shadows.shadowOf(activity).receiveResult(grantedReq.intent, Activity.RESULT_OK, grantedResult)
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.showPrivateCamera)
+
+            // 3. Capturing a JPEG photo encrypts directly into vault_blobs, inherits folder, zeroes buffer.
+            activityViewModel.createFolder("Receipts")
+            activityViewModel.selectFolderFilter("Receipts")
+            val jpegPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 5, 6, 7, 0xFF.toByte(), 0xD9.toByte())
+            val mutableBuffer = jpegPayload.copyOf()
+            activityViewModel.saveCapturedPrivatePhoto(mutableBuffer)
+
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+            assertTrue(mutableBuffer.all { it == 0.toByte() })
+            val savedPhoto = activityViewModel.uiState.value.files.single()
+            assertEquals("Receipts", savedPhoto.folderName)
+            assertEquals("image/jpeg", savedPhoto.mimeType)
+            assertTrue(Regex("""^Private_Photo_\d{8}_\d{6}\.jpg$""").matches(savedPhoto.originalName))
+            assertArrayEquals(jpegPayload, repository.decryptDocumentBytes(savedPhoto.id))
+            assertFalse(context.cacheDir.walkTopDown().any { it.isFile && it.extension.equals("jpg", ignoreCase = true) })
+
+            // 4. When permission is already granted, requestOpenPrivateCamera opens immediately without picker guard,
+            // and normal backgrounding dismisses the camera & locks the vault.
+            Shadows.shadowOf(app).grantPermissions(Manifest.permission.CAMERA)
+            activity.requestOpenPrivateCamera()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertTrue(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.pause().stop()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertFalse(activityViewModel.uiState.value.showPrivateCamera)
+
+            controller.destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun breakInAuditLogAndIntruderSnapPermissionAndCaptureEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+            val app = activity.application
+
+            // Silent IntruderSnapCapturer degrades gracefully when CAMERA permission is missing.
+            Shadows.shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+            var silentResult: ByteArray? = byteArrayOf(1)
+            IntruderSnapCapturer(activity).captureSilentFrontSnap(activity) { silentResult = it }
+            assertNull(silentResult)
+
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.setVaultPin("2468", "2468")
+            activityViewModel.setDecoyPin("9876", "9876")
+
+            // 1. Enabling Intruder Selfie without permission guards vault across onStop() and stays off if denied.
+            activity.requestEnableIntruderSnap(true)
+            val deniedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(deniedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            controller.pause().stop()
+            assertTrue("Vault must stay unlocked during CAMERA permission dialog", activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            Shadows.shadowOf(activity).receiveResult(
+                deniedReq.intent,
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", arrayOf(Manifest.permission.CAMERA))
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", intArrayOf(PackageManager.PERMISSION_DENIED))
+                }
+            )
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.isIntruderSnapEnabled)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+
+            // 2. Permission grant turns Intruder Selfie on.
+            activity.requestEnableIntruderSnap(true)
+            val grantedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(grantedReq)
+            controller.pause().stop()
+            controller.restart().start()
+            Shadows.shadowOf(activity).receiveResult(
+                grantedReq.intent,
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", arrayOf(Manifest.permission.CAMERA))
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", intArrayOf(PackageManager.PERMISSION_GRANTED))
+                }
+            )
+            controller.resume()
+            assertTrue(activityViewModel.uiState.value.isIntruderSnapEnabled)
+
+            // 3. 3 failed PIN attempts queue & safely consume Intruder capture without crashing lock UI.
+            activityViewModel.lockVault()
+            activityViewModel.unlockWithPin("0001")
+            activityViewModel.unlockWithPin("0002")
+            activityViewModel.unlockWithPin("0003")
+            val log3Id = activityViewModel.uiState.value.pendingIntruderCaptureLogId
+            assertNotNull(log3Id)
+
+            val snapBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 4, 5, 6, 0xFF.toByte(), 0xD9.toByte())
+            activityViewModel.onIntruderPhotoCaptured(log3Id!!, snapBytes.copyOf())
+            assertNull(activityViewModel.uiState.value.pendingIntruderCaptureLogId)
+
+            // 4. Decoy session isolates logs and primary snapshots.
+            activityViewModel.unlockWithPin("9876")
+            assertTrue(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(activityViewModel.uiState.value.breakInLogs.isEmpty())
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            // 5. Primary unlock exposes break-in logs, opens View Snap in viewer, and clears logs cleanly.
+            activityViewModel.lockVault()
+            activityViewModel.unlockWithPin("2468")
+            assertFalse(activityViewModel.uiState.value.isDecoySession)
+            assertEquals(3, activityViewModel.uiState.value.breakInLogs.size)
+            val snapFileId = activityViewModel.uiState.value.breakInLogs.first { it.id == log3Id }.vaultFileId
+            assertNotNull(snapFileId)
+
+            activityViewModel.openBreakInSnap(snapFileId!!)
+            assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            activityViewModel.closeDocumentViewer()
+
+            activityViewModel.clearBreakInLogs()
+            assertTrue(activityViewModel.uiState.value.breakInLogs.isEmpty())
+            assertFalse("Intruder snap encrypted file must remain in primary vault after clearing logs", activityViewModel.uiState.value.files.isEmpty())
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+            controller.pause().stop().destroy()
+        } finally {
             MainActivity.viewModelFactoryOverride = null
         }
     }

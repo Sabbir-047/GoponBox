@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer calculator bezel strictly inside 66x66 safe zone (29..79, 24..84) -->
+    <path
+        android:fillColor="#334155"
+        android:pathData="M34,24h40c3.31,0 6,2.69 6,6v48c0,3.31 -2.69,6 -6,6H34c-3.31,0 -6,-2.69 -6,-6V30C28,26.69 30.69,24 34,24z" />
+
+    <!-- LCD Display window -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M34,30h40c1.1,0 2,0.9 2,2v10c0,1.1 -0.9,2 -2,2H34c-1.1,0 -2,-0.9 -2,-2V32C32,30.9 32.9,30 34,30z" />
+
+    <!-- Keypad Row 1 -->
+    <path
+        android:fillColor="#475569"
+        android:pathData="M35,50h8c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-8C33,50.9 33.9,50 35,50z" />
+    <path
+        android:fillColor="#475569"
+        android:pathData="M50,50h8c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-8C48,50.9 48.9,50 50,50z" />
+    <path
+        android:fillColor="#475569"
+        android:pathData="M65,50h8c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-8C63,50.9 63.9,50 65,50z" />
+
+    <!-- Keypad Row 2 (wide = button on right) -->
+    <path
+        android:fillColor="#475569"
+        android:pathData="M35,66h8c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-8C33,66.9 33.9,66 35,66z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M50,66h23c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2H50c-1.1,0 -2,-0.9 -2,-2v-8C48,66.9 48.9,66 50,66z" />
+
+    <!-- Plus symbol -->
+    <path
+        android:pathData="M39,53v6M36,56h6"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+
+    <!-- Minus symbol -->
+    <path
+        android:pathData="M51,56h6"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+
+    <!-- Multiply symbol -->
+    <path
+        android:pathData="M66.5,53.5l5,5M71.5,53.5l-5,5"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+
+    <!-- Divide symbol -->
+    <path
+        android:pathData="M36,72h6"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M39,69.5m-1.1,0a1.1,1.1 0,1 1,2.2 0a1.1,1.1 0,1 1,-2.2 0" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M39,74.5m-1.1,0a1.1,1.1 0,1 1,2.2 0a1.1,1.1 0,1 1,-2.2 0" />
+
+    <!-- Equals symbol -->
+    <path
+        android:pathData="M57,70.2h9M57,73.8h9"
+        android:strokeColor="#0F172A"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.2" />
+</vector>

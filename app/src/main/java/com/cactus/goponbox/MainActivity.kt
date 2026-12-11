@@ -1,9 +1,11 @@
 package com.cactus.goponbox
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -22,6 +24,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -29,6 +32,8 @@ import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.FaceDownPanicEvaluator
+import com.cactus.goponbox.security.IntruderSnapCapturer
+import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.ui.GoponBoxTheme
 import com.cactus.goponbox.ui.VaultRootScreen
@@ -80,6 +85,12 @@ class MainActivity : FragmentActivity() {
 
     private var pendingRestoreDocumentId: String? = null
     private var pendingMediaDeleteFileName: String? = null
+    private var pendingCameraPurpose: CameraPermissionPurpose = CameraPermissionPurpose.PRIVATE_CAMERA
+
+    private enum class CameraPermissionPurpose {
+        PRIVATE_CAMERA,
+        INTRUDER_SNAP
+    }
 
     private val vaultRepository: VaultRepository by lazy {
         val database = VaultDatabase.getInstance(applicationContext)
@@ -93,10 +104,19 @@ class MainActivity : FragmentActivity() {
         PinSecurityManager(applicationContext)
     }
 
+    private val launcherDisguiseManager: LauncherDisguiseManager by lazy {
+        LauncherDisguiseManager(applicationContext)
+    }
+
+    private val intruderSnapCapturer: IntruderSnapCapturer by lazy {
+        IntruderSnapCapturer(applicationContext)
+    }
+
     internal val viewModel: VaultViewModel by viewModels {
         viewModelFactoryOverride ?: VaultViewModel.provideFactory(
             repository = vaultRepository,
-            pinSecurityManager = pinSecurityManager
+            pinSecurityManager = pinSecurityManager,
+            launcherDisguiseManager = launcherDisguiseManager
         )
     }
 
@@ -125,6 +145,11 @@ class MainActivity : FragmentActivity() {
             onBackupImportPickerResult(selectedUri)
         }
 
+    private val cameraPermissionLauncher: ActivityResultLauncher<String> =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            onCameraPermissionResult(granted)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState != null) {
@@ -133,13 +158,14 @@ class MainActivity : FragmentActivity() {
             isLaunchingSystemDialog = savedInstanceState.getBoolean(KEY_LAUNCHING_SYSTEM_DIALOG, false)
             pendingRestoreDocumentId = savedInstanceState.getString(KEY_PENDING_RESTORE_ID)
             pendingMediaDeleteFileName = savedInstanceState.getString(KEY_PENDING_MEDIA_DELETE_NAME)
+            val savedPurpose = savedInstanceState.getString(KEY_CAMERA_PURPOSE)
+            pendingCameraPurpose = runCatching {
+                if (savedPurpose != null) CameraPermissionPurpose.valueOf(savedPurpose) else CameraPermissionPurpose.PRIVATE_CAMERA
+            }.getOrDefault(CameraPermissionPurpose.PRIVATE_CAMERA)
         }
 
-        // Harden SurfaceFlinger window buffer against screenshots and recents previews.
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE
-        )
+        // Apply initial FLAG_SECURE state and sync reactively across UI state updates.
+        syncScreenProtectionFlag(viewModel.uiState.value.isScreenProtectionEnabled)
         enableEdgeToEdge()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -148,6 +174,7 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             viewModel.uiState.collect { state ->
                 syncPanicSensorRegistration(state)
+                syncScreenProtectionFlag(state.isScreenProtectionEnabled)
             }
         }
 
@@ -205,6 +232,17 @@ class MainActivity : FragmentActivity() {
                     launchBackupImportPicker()
                 }
 
+                LaunchedEffect(uiState.pendingIntruderCaptureLogId, uiState.isUnlocked) {
+                    val logId = uiState.pendingIntruderCaptureLogId ?: return@LaunchedEffect
+                    viewModel.consumePendingIntruderCapture()
+                    if (uiState.isUnlocked) return@LaunchedEffect
+                    intruderSnapCapturer.captureSilentFrontSnap(this@MainActivity) { jpegBytes ->
+                        if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                            viewModel.onIntruderPhotoCaptured(logId, jpegBytes)
+                        }
+                    }
+                }
+
                 VaultRootScreen(
                     uiState = uiState,
                     onUnlockClick = { viewModel.authenticate(this@MainActivity) },
@@ -219,11 +257,19 @@ class MainActivity : FragmentActivity() {
                     onPinBackspace = viewModel::onPinBackspace,
                     onPinClear = viewModel::clearEnteredPin,
                     onPinSubmit = viewModel::submitEnteredPin,
+                    onSubmitCalculatorPin = { pin, onResult ->
+                        viewModel.submitPin(pin, onResult)
+                    },
                     onSetVaultPin = viewModel::setVaultPin,
                     onRemoveVaultPin = viewModel::removeVaultPin,
                     onSetDecoyPin = viewModel::setDecoyPin,
                     onRemoveDecoyPin = viewModel::removeDecoyPin,
                     onSetPanicLockEnabled = viewModel::setPanicLockEnabled,
+                    onSetScreenProtectionEnabled = viewModel::setScreenProtectionEnabled,
+                    onSetCalculatorDisguiseEnabled = viewModel::setCalculatorDisguiseEnabled,
+                    onSetIntruderSnapEnabled = ::requestEnableIntruderSnap,
+                    onViewBreakInSnap = viewModel::openBreakInSnap,
+                    onClearBreakInLogs = viewModel::clearBreakInLogs,
                     onConsumePinSettingsRequest = viewModel::consumeOpenPinSettingsRequest,
                     onRequestBackupExport = viewModel::requestBackupExport,
                     onRequestBackupImportPicker = viewModel::requestBackupImportPicker,
@@ -240,6 +286,10 @@ class MainActivity : FragmentActivity() {
                         viewModel.saveNote(title, content, folder)
                     },
                     onDismissNoteEditor = viewModel::closeNoteEditor,
+                    onPrivateCameraClick = ::requestOpenPrivateCamera,
+                    onDismissPrivateCamera = viewModel::closePrivateCamera,
+                    onCapturePrivatePhoto = viewModel::saveCapturedPrivatePhoto,
+                    onPrivateCameraError = viewModel::reportError,
                     onImportClick = { launchOpenDocumentPicker() },
                     onOpenDocument = viewModel::requestOpenDocument,
                     onCloseViewer = viewModel::closeDocumentViewer,
@@ -353,6 +403,71 @@ class MainActivity : FragmentActivity() {
         viewModel.onBackupImportUriSelected(selectedUri)
     }
 
+    internal fun requestOpenPrivateCamera() {
+        if (!viewModel.uiState.value.isUnlocked) return
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPermission) {
+            viewModel.openPrivateCamera()
+        } else {
+            pendingCameraPurpose = CameraPermissionPurpose.PRIVATE_CAMERA
+            launchDocumentPickerSafely {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    internal fun requestEnableIntruderSnap(enabled: Boolean) {
+        val state = viewModel.uiState.value
+        if (!state.isUnlocked || state.isDecoySession) return
+        if (!enabled) {
+            viewModel.setIntruderSnapEnabled(false)
+            return
+        }
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPermission) {
+            viewModel.setIntruderSnapEnabled(true)
+        } else {
+            pendingCameraPurpose = CameraPermissionPurpose.INTRUDER_SNAP
+            launchDocumentPickerSafely {
+                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    internal fun onCameraPermissionResult(granted: Boolean) {
+        isLaunchingDocumentPicker = false
+        syncPanicSensorRegistration()
+        val purpose = pendingCameraPurpose
+        pendingCameraPurpose = CameraPermissionPurpose.PRIVATE_CAMERA
+        when (purpose) {
+            CameraPermissionPurpose.PRIVATE_CAMERA -> {
+                if (granted) {
+                    viewModel.openPrivateCamera()
+                } else {
+                    viewModel.reportError(
+                        "Camera permission is required for Zero-Gallery Private Camera."
+                    )
+                }
+            }
+            CameraPermissionPurpose.INTRUDER_SNAP -> {
+                if (granted) {
+                    viewModel.setIntruderSnapEnabled(true)
+                } else {
+                    viewModel.setIntruderSnapEnabled(false)
+                    viewModel.reportError(
+                        "Camera permission is required for Intruder Selfie audit captures."
+                    )
+                }
+            }
+        }
+    }
+
     internal fun launchMediaDeletePrompt(sourceUri: Uri, documentName: String?) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             viewModel.onMediaDeleteResult(deleted = false, documentName = documentName)
@@ -402,6 +517,7 @@ class MainActivity : FragmentActivity() {
         outState.putBoolean(KEY_LAUNCHING_SYSTEM_DIALOG, isLaunchingSystemDialog)
         outState.putString(KEY_PENDING_RESTORE_ID, pendingRestoreDocumentId)
         outState.putString(KEY_PENDING_MEDIA_DELETE_NAME, pendingMediaDeleteFileName)
+        outState.putString(KEY_CAMERA_PURPOSE, pendingCameraPurpose.name)
     }
 
     override fun onResume() {
@@ -432,6 +548,14 @@ class MainActivity : FragmentActivity() {
                 }
                 else -> viewModel.lockVault()
             }
+        }
+    }
+
+    internal fun syncScreenProtectionFlag(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
     }
 
@@ -474,6 +598,7 @@ class MainActivity : FragmentActivity() {
         private const val KEY_LAUNCHING_SYSTEM_DIALOG = "state_launching_system_dialog"
         private const val KEY_PENDING_RESTORE_ID = "state_pending_restore_id"
         private const val KEY_PENDING_MEDIA_DELETE_NAME = "state_pending_media_delete_name"
+        private const val KEY_CAMERA_PURPOSE = "state_camera_purpose"
 
         internal var viewModelFactoryOverride: ViewModelProvider.Factory? = null
     }
