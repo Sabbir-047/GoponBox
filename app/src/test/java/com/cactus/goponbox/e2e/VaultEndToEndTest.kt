@@ -32,6 +32,7 @@ import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.BiometricAuthManager
 import com.cactus.goponbox.security.CryptoEngine
+import com.cactus.goponbox.security.IntruderSnapCapturer
 import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
@@ -1374,6 +1375,114 @@ class VaultEndToEndTest {
             assertFalse(activityViewModel.uiState.value.showPrivateCamera)
 
             controller.destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun breakInAuditLogAndIntruderSnapPermissionAndCaptureEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+            val app = activity.application
+
+            // Silent IntruderSnapCapturer degrades gracefully when CAMERA permission is missing.
+            Shadows.shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+            var silentResult: ByteArray? = byteArrayOf(1)
+            IntruderSnapCapturer(activity).captureSilentFrontSnap(activity) { silentResult = it }
+            assertNull(silentResult)
+
+            activityViewModel.onAuthenticationSucceeded()
+            activityViewModel.setVaultPin("2468", "2468")
+            activityViewModel.setDecoyPin("9876", "9876")
+
+            // 1. Enabling Intruder Selfie without permission guards vault across onStop() and stays off if denied.
+            activity.requestEnableIntruderSnap(true)
+            val deniedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(deniedReq)
+            assertTrue(activity.isLaunchingDocumentPicker)
+            controller.pause().stop()
+            assertTrue("Vault must stay unlocked during CAMERA permission dialog", activityViewModel.uiState.value.isUnlocked)
+
+            controller.restart().start()
+            Shadows.shadowOf(activity).receiveResult(
+                deniedReq.intent,
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", arrayOf(Manifest.permission.CAMERA))
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", intArrayOf(PackageManager.PERMISSION_DENIED))
+                }
+            )
+            controller.resume()
+            assertFalse(activity.isLaunchingDocumentPicker)
+            assertFalse(activityViewModel.uiState.value.isIntruderSnapEnabled)
+            assertNotNull(activityViewModel.uiState.value.errorMessage)
+
+            // 2. Permission grant turns Intruder Selfie on.
+            activity.requestEnableIntruderSnap(true)
+            val grantedReq = Shadows.shadowOf(activity).nextStartedActivityForResult
+            assertNotNull(grantedReq)
+            controller.pause().stop()
+            controller.restart().start()
+            Shadows.shadowOf(activity).receiveResult(
+                grantedReq.intent,
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", arrayOf(Manifest.permission.CAMERA))
+                    putExtra("android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS", intArrayOf(PackageManager.PERMISSION_GRANTED))
+                }
+            )
+            controller.resume()
+            assertTrue(activityViewModel.uiState.value.isIntruderSnapEnabled)
+
+            // 3. 3 failed PIN attempts queue & safely consume Intruder capture without crashing lock UI.
+            activityViewModel.lockVault()
+            activityViewModel.unlockWithPin("0001")
+            activityViewModel.unlockWithPin("0002")
+            activityViewModel.unlockWithPin("0003")
+            val log3Id = activityViewModel.uiState.value.pendingIntruderCaptureLogId
+            assertNotNull(log3Id)
+
+            val snapBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 4, 5, 6, 0xFF.toByte(), 0xD9.toByte())
+            activityViewModel.onIntruderPhotoCaptured(log3Id!!, snapBytes.copyOf())
+            assertNull(activityViewModel.uiState.value.pendingIntruderCaptureLogId)
+
+            // 4. Decoy session isolates logs and primary snapshots.
+            activityViewModel.unlockWithPin("9876")
+            assertTrue(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(activityViewModel.uiState.value.breakInLogs.isEmpty())
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+
+            // 5. Primary unlock exposes break-in logs, opens View Snap in viewer, and clears logs cleanly.
+            activityViewModel.lockVault()
+            activityViewModel.unlockWithPin("2468")
+            assertFalse(activityViewModel.uiState.value.isDecoySession)
+            assertEquals(3, activityViewModel.uiState.value.breakInLogs.size)
+            val snapFileId = activityViewModel.uiState.value.breakInLogs.first { it.id == log3Id }.vaultFileId
+            assertNotNull(snapFileId)
+
+            activityViewModel.openBreakInSnap(snapFileId!!)
+            assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            activityViewModel.closeDocumentViewer()
+
+            activityViewModel.clearBreakInLogs()
+            assertTrue(activityViewModel.uiState.value.breakInLogs.isEmpty())
+            assertFalse("Intruder snap encrypted file must remain in primary vault after clearing logs", activityViewModel.uiState.value.files.isEmpty())
+            assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+            assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+            controller.pause().stop().destroy()
         } finally {
             MainActivity.viewModelFactoryOverride = null
         }

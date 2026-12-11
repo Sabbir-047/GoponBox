@@ -114,10 +114,13 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cactus.goponbox.R
+import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.security.CalculatorEngine
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PrivateCameraCapture
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private val Slate950 = Color(0xFF090D16)
@@ -208,6 +211,9 @@ fun VaultRootScreen(
     onSetPanicLockEnabled: (Boolean) -> Unit = {},
     onSetScreenProtectionEnabled: (Boolean) -> Unit = {},
     onSetCalculatorDisguiseEnabled: (Boolean) -> Unit = {},
+    onSetIntruderSnapEnabled: (Boolean) -> Unit = {},
+    onViewBreakInSnap: (String) -> Unit = {},
+    onClearBreakInLogs: () -> Unit = {},
     onConsumePinSettingsRequest: () -> Unit = {},
     onRequestBackupExport: (String, String) -> Unit = { _, _ -> },
     onRequestBackupImportPicker: () -> Unit = {},
@@ -287,6 +293,9 @@ fun VaultRootScreen(
                     onSetPanicLockEnabled = onSetPanicLockEnabled,
                     onSetScreenProtectionEnabled = onSetScreenProtectionEnabled,
                     onSetCalculatorDisguiseEnabled = onSetCalculatorDisguiseEnabled,
+                    onSetIntruderSnapEnabled = onSetIntruderSnapEnabled,
+                    onViewBreakInSnap = onViewBreakInSnap,
+                    onClearBreakInLogs = onClearBreakInLogs,
                     onConsumePinSettingsRequest = onConsumePinSettingsRequest,
                     onRequestBackupExport = onRequestBackupExport,
                     onRequestBackupImportPicker = onRequestBackupImportPicker,
@@ -735,6 +744,9 @@ private fun UnlockedVaultScreen(
     onSetPanicLockEnabled: (Boolean) -> Unit,
     onSetScreenProtectionEnabled: (Boolean) -> Unit,
     onSetCalculatorDisguiseEnabled: (Boolean) -> Unit,
+    onSetIntruderSnapEnabled: (Boolean) -> Unit,
+    onViewBreakInSnap: (String) -> Unit,
+    onClearBreakInLogs: () -> Unit,
     onConsumePinSettingsRequest: () -> Unit,
     onRequestBackupExport: (String, String) -> Unit,
     onRequestBackupImportPicker: () -> Unit,
@@ -1256,6 +1268,8 @@ private fun UnlockedVaultScreen(
             isPanicLockEnabled = uiState.isPanicLockEnabled,
             isScreenProtectionEnabled = uiState.isScreenProtectionEnabled,
             isCalculatorDisguiseEnabled = uiState.isCalculatorDisguiseEnabled,
+            isIntruderSnapEnabled = uiState.isIntruderSnapEnabled,
+            breakInLogs = uiState.breakInLogs,
             onDismiss = { showPinSecurityDialog = false },
             onSavePin = { newPin, confirmPin ->
                 onSetVaultPin(newPin, confirmPin)
@@ -1275,7 +1289,13 @@ private fun UnlockedVaultScreen(
             },
             onTogglePanicLock = onSetPanicLockEnabled,
             onToggleScreenProtection = onSetScreenProtectionEnabled,
-            onToggleCalculatorDisguise = onSetCalculatorDisguiseEnabled
+            onToggleCalculatorDisguise = onSetCalculatorDisguiseEnabled,
+            onToggleIntruderSnap = onSetIntruderSnapEnabled,
+            onViewBreakInSnap = { fileId ->
+                showPinSecurityDialog = false
+                onViewBreakInSnap(fileId)
+            },
+            onClearBreakInLogs = onClearBreakInLogs
         )
     }
 
@@ -1562,6 +1582,8 @@ private fun VaultPinSecurityDialog(
     isPanicLockEnabled: Boolean,
     isScreenProtectionEnabled: Boolean,
     isCalculatorDisguiseEnabled: Boolean,
+    isIntruderSnapEnabled: Boolean,
+    breakInLogs: List<BreakInLogEntity>,
     onDismiss: () -> Unit,
     onSavePin: (String, String) -> Unit,
     onRemovePin: () -> Unit,
@@ -1569,7 +1591,10 @@ private fun VaultPinSecurityDialog(
     onRemoveDecoyPin: () -> Unit,
     onTogglePanicLock: (Boolean) -> Unit,
     onToggleScreenProtection: (Boolean) -> Unit,
-    onToggleCalculatorDisguise: (Boolean) -> Unit
+    onToggleCalculatorDisguise: (Boolean) -> Unit,
+    onToggleIntruderSnap: (Boolean) -> Unit,
+    onViewBreakInSnap: (String) -> Unit,
+    onClearBreakInLogs: () -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
@@ -1699,6 +1724,39 @@ private fun VaultPinSecurityDialog(
                                 checked = isCalculatorDisguiseEnabled,
                                 enabled = isPinConfigured,
                                 onCheckedChange = onToggleCalculatorDisguise
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Intruder Selfie (3 Failed PINs)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Silently encrypt front-camera photo after 3 wrong PINs",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = isIntruderSnapEnabled,
+                                onCheckedChange = onToggleIntruderSnap
                             )
                         }
                     }
@@ -1840,6 +1898,106 @@ private fun VaultPinSecurityDialog(
                                     }
                                 ) {
                                     Text("Remove Decoy", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Break-In Audit Log (${breakInLogs.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (breakInLogs.isNotEmpty()) {
+                            TextButton(
+                                onClick = onClearBreakInLogs,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Clear Log", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+
+                    if (breakInLogs.isEmpty()) {
+                        Text(
+                            text = "No failed PIN attempts recorded.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            breakInLogs.take(15).forEach { entry ->
+                                val stamp = remember(entry.timestamp) {
+                                    SimpleDateFormat("MMM d, yyyy • HH:mm:ss", Locale.getDefault())
+                                        .format(Date(entry.timestamp))
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = stamp,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${entry.consecutiveFailures} failure${if (entry.consecutiveFailures == 1) "" else "s"}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                if (entry.triggeredLockout) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(999.dp),
+                                                        color = Rose950
+                                                    ) {
+                                                        Text(
+                                                            text = "LOCKOUT",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = Rose400,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        entry.vaultFileId?.let { snapFileId ->
+                                            TextButton(
+                                                onClick = { onViewBreakInSnap(snapFileId) },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("View Snap", color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

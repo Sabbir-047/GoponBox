@@ -11,8 +11,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * Application-private Room SQLite database (`vault.db`) storing encrypted file and folder metadata.
  */
 @Database(
-    entities = [VaultFileEntity::class, FolderEntity::class],
-    version = 5,
+    entities = [VaultFileEntity::class, FolderEntity::class, BreakInLogEntity::class],
+    version = 6,
     exportSchema = false
 )
 abstract class VaultDatabase : RoomDatabase() {
@@ -61,11 +61,20 @@ abstract class VaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS break_in_logs (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, timestamp INTEGER NOT NULL, consecutiveFailures INTEGER NOT NULL, triggeredLockout INTEGER NOT NULL, vaultFileId TEXT)"
+                )
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
-            MIGRATION_4_5
+            MIGRATION_4_5,
+            MIGRATION_5_6
         )
 
         /**

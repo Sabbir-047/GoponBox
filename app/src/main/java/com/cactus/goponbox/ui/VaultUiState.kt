@@ -1,6 +1,7 @@
 package com.cactus.goponbox.ui
 
 import android.net.Uri
+import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
 import com.cactus.goponbox.data.repository.VaultRepository
 import java.util.Locale
@@ -27,6 +28,9 @@ data class VaultUiState(
     val isPanicLockEnabled: Boolean = true,
     val isScreenProtectionEnabled: Boolean = true,
     val isCalculatorDisguiseEnabled: Boolean = false,
+    val isIntruderSnapEnabled: Boolean = false,
+    val breakInLogs: List<BreakInLogEntity> = emptyList(),
+    val pendingIntruderCaptureLogId: Long? = null,
     val isPinEntryMode: Boolean = false,
     val enteredPin: String = "",
     val pinFailedAttempts: Int = 0,

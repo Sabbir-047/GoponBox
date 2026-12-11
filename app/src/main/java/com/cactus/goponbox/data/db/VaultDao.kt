@@ -61,5 +61,17 @@ interface VaultDao {
         """
     )
     fun observeFolderNames(isDecoy: Boolean = false): Flow<List<String>>
+
+    @Insert
+    suspend fun insertBreakInLog(log: BreakInLogEntity): Long
+
+    @Query("UPDATE break_in_logs SET vaultFileId = :vaultFileId WHERE id = :logId")
+    suspend fun updateBreakInLogVaultFileId(logId: Long, vaultFileId: String)
+
+    @Query("SELECT * FROM break_in_logs ORDER BY timestamp DESC, id DESC")
+    fun observeBreakInLogs(): Flow<List<BreakInLogEntity>>
+
+    @Query("DELETE FROM break_in_logs")
+    suspend fun clearBreakInLogs()
 }
 

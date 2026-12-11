@@ -10,6 +10,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.FolderEntity
 import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultFileEntity
@@ -25,6 +26,9 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -123,6 +127,83 @@ class VaultRepository internal constructor(
      */
     fun setScreenProtectionEnabled(enabled: Boolean) {
         securityPrefs.edit().putBoolean(KEY_SCREEN_PROTECTION_ENABLED, enabled).commit()
+    }
+
+    /**
+     * Returns whether automatic front-camera Intruder Selfie capture is enabled (`false` by default).
+     */
+    fun isIntruderSnapEnabled(): Boolean =
+        securityPrefs.getBoolean(KEY_INTRUDER_SNAP_ENABLED, false)
+
+    /**
+     * Persists the user's Intruder Selfie preference across restarts.
+     */
+    fun setIntruderSnapEnabled(enabled: Boolean) {
+        securityPrefs.edit().putBoolean(KEY_INTRUDER_SNAP_ENABLED, enabled).commit()
+    }
+
+    /**
+     * Records a failed vault PIN attempt in the Room break-in audit log and returns the new row ID.
+     */
+    suspend fun recordFailedPinAttempt(
+        consecutiveFailures: Int,
+        triggeredLockout: Boolean,
+        timestampMs: Long = System.currentTimeMillis()
+    ): Long = withContext(ioDispatcher) {
+        vaultDao.insertBreakInLog(
+            BreakInLogEntity(
+                timestamp = timestampMs,
+                consecutiveFailures = consecutiveFailures,
+                triggeredLockout = triggeredLockout,
+                vaultFileId = null
+            )
+        )
+    }
+
+    /**
+     * Encrypts [jpegBytes] directly into the primary vault (`isDecoy = false`) without touching
+     * `cacheDir`, attaches the resulting document ID to [logId], and zeroes [jpegBytes] in
+     * `finally`.
+     */
+    suspend fun attachIntruderPhotoToLog(
+        logId: Long,
+        jpegBytes: ByteArray
+    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+        try {
+            require(logId > 0L) { "Invalid break-in log ID: $logId" }
+            require(jpegBytes.isNotEmpty()) { "Captured intruder JPEG buffer is empty." }
+            val timestamp = System.currentTimeMillis()
+            val fileName = "Intruder_Snap_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestamp))}.jpg"
+            val saved = importDecryptedBytes(
+                originalName = fileName,
+                mimeType = "image/jpeg",
+                payload = jpegBytes,
+                createdAt = timestamp,
+                folderName = null,
+                isNote = false,
+                isDecoy = false
+            )
+            vaultDao.updateBreakInLogVaultFileId(logId = logId, vaultFileId = saved.id)
+            Result.success(saved)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            jpegBytes.fill(0)
+        }
+    }
+
+    /**
+     * Observes break-in audit log entries ordered newest-first.
+     */
+    fun observeBreakInLogs(): Flow<List<BreakInLogEntity>> = vaultDao.observeBreakInLogs()
+
+    /**
+     * Deletes all recorded entries from the break-in audit log table.
+     */
+    suspend fun clearBreakInLogs() = withContext(ioDispatcher) {
+        vaultDao.clearBreakInLogs()
     }
 
     /**
@@ -1069,6 +1150,7 @@ class VaultRepository internal constructor(
         private const val SECURITY_PREFS_NAME = "goponbox_security_prefs"
         private const val KEY_PANIC_LOCK_ENABLED = "panic_lock_enabled"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
+        private const val KEY_INTRUDER_SNAP_ENABLED = "intruder_snap_enabled"
         private const val MAX_NOTE_TITLE_LENGTH = 120
         private const val MAX_FOLDER_NAME_LENGTH = 48
         private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024

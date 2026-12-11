@@ -624,6 +624,68 @@ class VaultRepositoryTest {
         assertTrue(repository.isScreenProtectionEnabled())
     }
 
+    @Test
+    fun breakInAuditLogRecordsFailuresAttachesPrimaryEncryptedIntruderSnapAndClearsLogs() = runTest {
+        assertFalse(repository.isIntruderSnapEnabled())
+        repository.setIntruderSnapEnabled(true)
+        val reloadedRepo = VaultRepository(
+            context = context,
+            vaultDao = vaultDao,
+            cryptoEngine = testCryptoEngine,
+            ioDispatcher = UnconfinedTestDispatcher(),
+            fileUriResolver = { file -> Uri.fromFile(file) }
+        )
+        assertTrue(reloadedRepo.isIntruderSnapEnabled())
+
+        val id1 = repository.recordFailedPinAttempt(
+            consecutiveFailures = 1,
+            triggeredLockout = false,
+            timestampMs = 1_000L
+        )
+        val id3 = repository.recordFailedPinAttempt(
+            consecutiveFailures = 3,
+            triggeredLockout = false,
+            timestampMs = 3_000L
+        )
+        val id5 = repository.recordFailedPinAttempt(
+            consecutiveFailures = 5,
+            triggeredLockout = true,
+            timestampMs = 5_000L
+        )
+
+        val initialLogs = repository.observeBreakInLogs().first()
+        assertEquals(listOf(id5, id3, id1), initialLogs.map { it.id })
+        assertTrue(initialLogs[0].triggeredLockout)
+        assertFalse(initialLogs[1].triggeredLockout)
+
+        val jpegBytes = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(),
+            12, 34, 56, 78,
+            0xFF.toByte(), 0xD9.toByte()
+        )
+        val mutableJpeg = jpegBytes.copyOf()
+        val attachResult = repository.attachIntruderPhotoToLog(id3, mutableJpeg)
+        assertTrue(attachResult.isSuccess)
+        assertTrue("Transient intruder JPEG buffer must be zeroed in finally", mutableJpeg.all { it == 0.toByte() })
+
+        val snapDoc = attachResult.getOrThrow()
+        assertTrue(Regex("""^Intruder_Snap_\d{8}_\d{6}\.jpg$""").matches(snapDoc.originalName))
+        assertEquals("image/jpeg", snapDoc.mimeType)
+        assertFalse("Intruder snap must belong strictly to primary vault", snapDoc.isDecoy)
+        assertArrayEquals(jpegBytes, repository.decryptDocumentBytes(snapDoc.id, isDecoy = false))
+        assertTrue(repository.getVaultFilesSnapshot(isDecoy = true).isEmpty())
+        assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+        val updatedLogs = repository.observeBreakInLogs().first()
+        assertEquals(snapDoc.id, updatedLogs.first { it.id == id3 }.vaultFileId)
+
+        repository.clearBreakInLogs()
+        assertTrue(repository.observeBreakInLogs().first().isEmpty())
+        // Clearing audit logs preserves the captured encrypted snapshot in the vault.
+        assertEquals(listOf(snapDoc.id), repository.getVaultFilesSnapshot(isDecoy = false).map { it.id })
+    }
+
     class DeletableTestProvider : ContentProvider() {
         private data class Entry(
             val name: String,

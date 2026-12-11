@@ -25,6 +25,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -809,6 +810,105 @@ class VaultViewModelTest {
         assertEquals(1, decoyDocs.size)
         assertArrayEquals(decoyBytes, repository.decryptDocumentBytes(decoyDocs.first().id))
         assertEquals(2, repository.getVaultFilesSnapshot(isDecoy = false).size)
+    }
+
+    @Test
+    fun breakInAuditLogAndIntruderSnapHandleStandardAndCalculatorPinsAndDecoyIsolation() = runTest {
+        assertFalse(viewModel.uiState.value.isIntruderSnapEnabled)
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+
+        // Locked: cannot toggle Intruder Selfie or clear logs.
+        viewModel.setIntruderSnapEnabled(true)
+        assertFalse(viewModel.uiState.value.isIntruderSnapEnabled)
+
+        // Unlock primary -> configure Primary & Decoy PIN + enable Intruder Selfie.
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("2468", "2468")
+        viewModel.setDecoyPin("1357", "1357")
+        viewModel.setIntruderSnapEnabled(true)
+        assertTrue(viewModel.uiState.value.isIntruderSnapEnabled)
+
+        // Lock and fail 3 times via standard PIN keypad path -> triggers capture at 3rd failure.
+        viewModel.lockVault()
+        viewModel.togglePinEntryMode(true)
+        "0001".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        "0002".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        "0003".forEach(viewModel::onPinDigitEntered)
+        viewModel.submitEnteredPin()
+        val thirdLogId = viewModel.uiState.value.pendingIntruderCaptureLogId
+        assertNotNull("3rd consecutive failed PIN must queue intruder capture", thirdLogId)
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+
+        // Attach JPEG bytes captured for log #3 -> stored only in primary vault & zeroed.
+        val snapJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 11, 22, 33, 0xFF.toByte(), 0xD9.toByte())
+        val mutableSnap = snapJpeg.copyOf()
+        viewModel.onIntruderPhotoCaptured(thirdLogId!!, mutableSnap)
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+        assertTrue(mutableSnap.all { it == 0.toByte() })
+
+        // Failures 4 and 5 -> 5th triggers cooldown lockout flag in audit log.
+        viewModel.unlockWithPin("0004")
+        viewModel.unlockWithPin("0005")
+        val logsSnapshot = repository.observeBreakInLogs().first()
+        assertEquals(5, logsSnapshot.size)
+        assertTrue(logsSnapshot.first().triggeredLockout)
+        val linkedSnapId = logsSnapshot.first { it.id == thirdLogId }.vaultFileId
+        assertNotNull(linkedSnapId)
+
+        // Advance clock past cooldown, unlock DECOY session -> audit logs & toggles stay completely hidden/blocked.
+        fakeNowMs += 31_000L
+        viewModel.submitPin("1357")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue("Decoy session must not expose primary break-in logs", viewModel.uiState.value.breakInLogs.isEmpty())
+        assertTrue("Decoy session must not list primary intruder snap file", viewModel.uiState.value.files.isEmpty())
+        viewModel.setIntruderSnapEnabled(false)
+        assertTrue(viewModel.uiState.value.isIntruderSnapEnabled)
+        viewModel.clearBreakInLogs()
+        assertEquals(5, repository.observeBreakInLogs().first().size)
+        viewModel.openBreakInSnap(linkedSnapId!!)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+
+        // Unlock Primary via Calculator Disguise mode -> another 3 failed submitPin attempts trigger another snap cleanly.
+        viewModel.lockVault()
+        viewModel.submitPin("2468")
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        viewModel.setCalculatorDisguiseEnabled(true)
+        viewModel.lockVault()
+
+        viewModel.submitPin("9001")
+        viewModel.submitPin("9002")
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+        viewModel.submitPin("9003")
+        assertNotNull("Calculator disguise failed PINs must share break-in & snap pipeline", viewModel.uiState.value.pendingIntruderCaptureLogId)
+        assertNull(viewModel.uiState.value.errorMessage)
+        viewModel.consumePendingIntruderCapture()
+        assertNull(viewModel.uiState.value.pendingIntruderCaptureLogId)
+
+        // Unlock Primary again -> break-in logs visible, View Snap opens zero-leak viewer, missing snap shows clear status.
+        viewModel.submitPin("2468")
+        assertTrue(viewModel.uiState.value.isUnlocked)
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertEquals(8, viewModel.uiState.value.breakInLogs.size)
+
+        viewModel.openBreakInSnap(linkedSnapId)
+        assertTrue(viewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+        viewModel.closeDocumentViewer()
+
+        viewModel.deleteDocument(linkedSnapId)
+        viewModel.openBreakInSnap(linkedSnapId)
+        assertNull(viewModel.uiState.value.activeViewerContent)
+        assertNotNull(viewModel.uiState.value.statusMessage)
+
+        viewModel.clearBreakInLogs()
+        assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
+        viewModel.setCalculatorDisguiseEnabled(false)
     }
 
     class TestDocumentProvider : ContentProvider() {
