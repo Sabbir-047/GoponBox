@@ -5,8 +5,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.ByteArrayOutputStream
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
@@ -1120,6 +1122,110 @@ class VaultViewModelTest {
         viewModel.importDocument(ticketUri)
         val storedTicket = viewModel.uiState.value.files.first { it.originalName == "Ticket.pdf" }
         assertEquals("Trips", storedTicket.folderName)
+    }
+
+    @Test
+    fun gridViewTogglePersistsPreferenceCachesThumbnailsInMemoryAndClearsOnLockOrListSwitch() = runTest(testDispatcher) {
+        val pdfStubBitmap = Bitmap.createBitmap(64, 96, Bitmap.Config.ARGB_8888)
+        val gridStore = ViewModelStore()
+        try {
+            val gridVm = ViewModelProvider(
+                gridStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    biometricAuthManager = BiometricAuthManager(),
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher,
+                    launcherDisguiseManager = launcherDisguiseManager,
+                    pdfThumbnailRenderer = { _, pdfBytes, _ ->
+                        if (pdfBytes.decodeToString().startsWith("%PDF-")) pdfStubBitmap else null
+                    }
+                )
+            )[VaultViewModel::class.java]
+
+            assertFalse(gridVm.uiState.value.isGridView)
+            assertFalse(repository.isGridViewEnabled())
+
+            gridVm.onAuthenticationSucceeded()
+            gridVm.toggleViewMode()
+            assertTrue(gridVm.uiState.value.isGridView)
+            assertTrue(repository.isGridViewEnabled())
+
+            val sourceBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            val pngBytes = ByteArrayOutputStream().use { out ->
+                sourceBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            }
+            sourceBitmap.recycle()
+
+            val imageUri = registerSafDocument("Grid_Photo.png", "image/png", pngBytes)
+            val pdfUri = registerSafDocument("Grid_Contract.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            gridVm.importDocument(imageUri)
+            gridVm.importDocument(pdfUri)
+            gridVm.saveNote("Grid Secret Note", "First line\nSecond line of secret note")
+
+            val imageDoc = gridVm.uiState.value.files.first { it.originalName == "Grid_Photo.png" }
+            val pdfDoc = gridVm.uiState.value.files.first { it.originalName == "Grid_Contract.pdf" }
+            val noteDoc = gridVm.uiState.value.files.first { it.isNote }
+
+            gridVm.requestGridThumbnail(imageDoc)
+            gridVm.requestGridThumbnail(pdfDoc)
+            gridVm.requestGridThumbnail(noteDoc)
+
+            assertNotNull(gridVm.uiState.value.gridThumbnails[imageDoc.id])
+            assertEquals(pdfStubBitmap, gridVm.uiState.value.gridThumbnails[pdfDoc.id])
+            assertEquals(
+                "First line Second line of secret note",
+                gridVm.uiState.value.gridNotePreviews[noteDoc.id]
+            )
+            assertTrue(
+                "Grid thumbnails must never write files to viewer_ephemeral cache",
+                viewerEphemeralDir.listFiles().isNullOrEmpty()
+            )
+            assertTrue(
+                "Grid thumbnails must never write files to decrypted_temp cache",
+                tempDecryptedDir.listFiles().isNullOrEmpty()
+            )
+
+            // Switching back to List View clears in-memory caches immediately.
+            gridVm.toggleViewMode()
+            assertFalse(gridVm.uiState.value.isGridView)
+            assertFalse(repository.isGridViewEnabled())
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(gridVm.uiState.value.gridNotePreviews.isEmpty())
+
+            // Re-enable Grid View, repopulate cache, and verify lockVault() wipes caches & blocks decoding.
+            gridVm.setGridView(true)
+            gridVm.requestGridThumbnail(imageDoc)
+            gridVm.requestGridThumbnail(noteDoc)
+            assertFalse(gridVm.uiState.value.gridThumbnails.isEmpty())
+
+            gridVm.lockVault()
+            assertFalse(gridVm.uiState.value.isUnlocked)
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(gridVm.uiState.value.gridNotePreviews.isEmpty())
+            gridVm.requestGridThumbnail(imageDoc)
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+
+            // Fresh ViewModel restores persisted isGridView == true preference.
+            val restoredStore = ViewModelStore()
+            try {
+                val restoredVm = ViewModelProvider(
+                    restoredStore,
+                    VaultViewModel.provideFactory(
+                        repository = repository,
+                        biometricAuthManager = BiometricAuthManager(),
+                        pinSecurityManager = pinSecurityManager,
+                        ioDispatcher = testDispatcher
+                    )
+                )[VaultViewModel::class.java]
+                assertTrue(restoredVm.uiState.value.isGridView)
+            } finally {
+                restoredStore.clear()
+            }
+        } finally {
+            gridStore.clear()
+        }
     }
 
     class TestDocumentProvider : ContentProvider() {

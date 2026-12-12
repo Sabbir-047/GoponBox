@@ -1,5 +1,7 @@
 package com.cactus.goponbox.ui
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
@@ -50,7 +52,9 @@ class VaultViewModel(
     private val pinSecurityManager: PinSecurityManager? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
-    private val launcherDisguiseManager: LauncherDisguiseManager? = null
+    private val launcherDisguiseManager: LauncherDisguiseManager? = null,
+    private val pdfThumbnailRenderer: (Context, ByteArray, Int) -> Bitmap? =
+        MediaDecodeOptimizer::renderPdfFirstPageThumbnail
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -58,13 +62,15 @@ class VaultViewModel(
             isPanicLockEnabled = repository.isPanicLockEnabled(),
             isScreenProtectionEnabled = repository.isScreenProtectionEnabled(),
             isCalculatorDisguiseEnabled = launcherDisguiseManager?.isCalculatorDisguiseEnabled() ?: false,
-            isIntruderSnapEnabled = repository.isIntruderSnapEnabled()
+            isIntruderSnapEnabled = repository.isIntruderSnapEnabled(),
+            isGridView = repository.isGridViewEnabled()
         )
     )
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
     private var cooldownTickerJob: Job? = null
     private var viewerLoadJob: Job? = null
+    private val thumbnailJobs = mutableMapOf<String, Job>()
     private var pendingExportPassphrase: CharArray? = null
 
     init {
@@ -797,6 +803,7 @@ class VaultViewModel(
         val previousViewer = _uiState.value.activeViewerContent
         viewerLoadJob?.cancel()
         viewerLoadJob = null
+        clearGridPreviewCaches()
         pendingExportPassphrase?.fill('\u0000')
         pendingExportPassphrase = null
         cooldownTickerJob?.cancel()
@@ -933,6 +940,141 @@ class VaultViewModel(
     fun selectFolderFilter(folder: String?) {
         val normalized = folder?.trim()?.takeIf { it.isNotEmpty() }
         _uiState.update { it.copy(selectedFolder = normalized) }
+    }
+
+    /**
+     * Toggles between List View and 2-Column Grid View on Home.
+     */
+    fun toggleViewMode() {
+        setGridView(!_uiState.value.isGridView)
+    }
+
+    /**
+     * Enables or disables 2-Column Grid View on Home, persisting preference and immediately
+     * clearing in-memory thumbnail/preview caches when switching back to List View.
+     */
+    fun setGridView(enabled: Boolean) {
+        repository.setGridViewEnabled(enabled)
+        if (!enabled) {
+            clearGridPreviewCaches()
+        }
+        _uiState.update { it.copy(isGridView = enabled) }
+    }
+
+    /**
+     * Decrypts [document] in RAM on [ioDispatcher] to populate zero-leak grid thumbnails (images
+     * and first-page PDFs bounded to 360px) or short encrypted-note snippets when Grid View is
+     * active and the vault is unlocked. Never persists thumbnails to `cacheDir` or external storage.
+     */
+    fun requestGridThumbnail(document: VaultFileEntity) {
+        val state = _uiState.value
+        if (!state.isUnlocked || !state.isGridView) return
+
+        val isNote = document.isNote
+        val isImage = !isNote && document.mimeType.startsWith("image/", ignoreCase = true)
+        val isPdf = !isNote && document.mimeType.equals("application/pdf", ignoreCase = true)
+        if (!isNote && !isImage && !isPdf) return
+
+        val alreadyCached = if (isNote) {
+            document.id in state.gridNotePreviews
+        } else {
+            document.id in state.gridThumbnails
+        }
+        if (alreadyCached || thumbnailJobs[document.id]?.isActive == true) return
+
+        val isDecoySession = state.isDecoySession
+        val launchedJob = viewModelScope.launch {
+            try {
+                if (isNote) {
+                    val snippet = withContext(ioDispatcher) {
+                        val decrypted = repository.readDecryptedBytes(document.id, isDecoy = isDecoySession)
+                        try {
+                            decrypted.toString(Charsets.UTF_8)
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                                .take(180)
+                        } finally {
+                            decrypted.fill(0)
+                        }
+                    }
+                    _uiState.update { current ->
+                        if (!current.isUnlocked || !current.isGridView || current.isDecoySession != isDecoySession) {
+                            current
+                        } else {
+                            current.copy(gridNotePreviews = current.gridNotePreviews + (document.id to snippet))
+                        }
+                    }
+                } else {
+                    val thumbnail = withContext(ioDispatcher) {
+                        val decrypted = repository.readDecryptedBytes(document.id, isDecoy = isDecoySession)
+                        try {
+                            if (isImage) {
+                                MediaDecodeOptimizer.decodeGridThumbnail(
+                                    decrypted,
+                                    MediaDecodeOptimizer.DEFAULT_GRID_THUMBNAIL_PX
+                                )
+                            } else {
+                                pdfThumbnailRenderer(
+                                    repository.applicationContext(),
+                                    decrypted,
+                                    MediaDecodeOptimizer.DEFAULT_GRID_THUMBNAIL_PX
+                                )
+                            }
+                        } finally {
+                            decrypted.fill(0)
+                        }
+                    }
+                    if (thumbnail != null) {
+                        _uiState.update { current ->
+                            if (!current.isUnlocked || !current.isGridView || current.isDecoySession != isDecoySession) {
+                                current
+                            } else {
+                                current.copy(gridThumbnails = current.gridThumbnails + (document.id to thumbnail))
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Grid thumbnails degrade cleanly to type placeholders when undecodable.
+            } finally {
+                val currentJob = coroutineContext[Job]
+                if (thumbnailJobs[document.id] === currentJob) {
+                    thumbnailJobs.remove(document.id)
+                }
+            }
+        }
+        if (launchedJob.isActive) {
+            thumbnailJobs[document.id] = launchedJob
+        }
+    }
+
+    private fun clearGridPreviewCaches() {
+        thumbnailJobs.values.forEach { it.cancel() }
+        thumbnailJobs.clear()
+        _uiState.update {
+            it.copy(
+                gridThumbnails = emptyMap(),
+                gridNotePreviews = emptyMap()
+            )
+        }
+    }
+
+    private fun evictGridPreview(documentId: String) {
+        thumbnailJobs.remove(documentId)?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                gridThumbnails = state.gridThumbnails - documentId,
+                gridNotePreviews = state.gridNotePreviews - documentId
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        thumbnailJobs.values.forEach { it.cancel() }
+        thumbnailJobs.clear()
     }
 
     /**
@@ -1168,6 +1310,7 @@ class VaultViewModel(
                         state.copy(
                             noteEditorState = null,
                             activeViewerContent = nextViewer,
+                            gridNotePreviews = state.gridNotePreviews - savedEntity.id,
                             statusMessage = if (documentId != null) {
                                 "Updated encrypted note \"${savedEntity.originalName}\"."
                             } else {
@@ -1586,6 +1729,7 @@ class VaultViewModel(
             val result = repository.deleteVaultFile(fileId, isDecoy = isDecoySession)
             result.fold(
                 onSuccess = {
+                    evictGridPreview(fileId)
                     val label = targetName?.let { "\"$it\"" } ?: "Document"
                     _uiState.update {
                         it.copy(statusMessage = "Moved $label to Recycle Bin (30-day retention).")
@@ -2121,7 +2265,9 @@ class VaultViewModel(
             pinSecurityManager: PinSecurityManager? = null,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
             backupManager: VaultBackupManager = VaultBackupManager(repository, ioDispatcher),
-            launcherDisguiseManager: LauncherDisguiseManager? = null
+            launcherDisguiseManager: LauncherDisguiseManager? = null,
+            pdfThumbnailRenderer: (Context, ByteArray, Int) -> Bitmap? =
+                MediaDecodeOptimizer::renderPdfFirstPageThumbnail
         ): ViewModelProvider.Factory {
             return object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -2135,7 +2281,8 @@ class VaultViewModel(
                         pinSecurityManager = pinSecurityManager,
                         ioDispatcher = ioDispatcher,
                         backupManager = backupManager,
-                        launcherDisguiseManager = launcherDisguiseManager
+                        launcherDisguiseManager = launcherDisguiseManager,
+                        pdfThumbnailRenderer = pdfThumbnailRenderer
                     ) as T
                 }
             }

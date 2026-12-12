@@ -1,5 +1,6 @@
 package com.cactus.goponbox.ui
 
+import android.graphics.Bitmap
 import android.net.Uri
 import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
@@ -43,6 +44,9 @@ data class VaultUiState(
     val decoySessionFolders: List<String> = emptyList(),
     val searchQuery: String = "",
     val selectedFolder: String? = null,
+    val isGridView: Boolean = false,
+    val gridThumbnails: Map<String, Bitmap> = emptyMap(),
+    val gridNotePreviews: Map<String, String> = emptyMap(),
     val noteEditorState: NoteEditorState? = null,
     val isImporting: Boolean = false,
     val isRestoring: Boolean = false,

@@ -12,7 +12,9 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
 import android.graphics.drawable.AdaptiveIconDrawable
+import java.io.ByteArrayOutputStream
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorManager
@@ -1609,6 +1611,88 @@ class VaultEndToEndTest {
             assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
             activityViewModel.closeDocumentViewer()
             assertNull(activityViewModel.uiState.value.activeViewerContent)
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun homeGridAndListViewSwitcherRendersThumbnailsAndOpensDocumentEndToEnd() = runTest(testDispatcher) {
+        val pdfStubBitmap = Bitmap.createBitmap(48, 72, Bitmap.Config.ARGB_8888)
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher,
+            pdfThumbnailRenderer = { _, pdfBytes, _ ->
+                if (pdfBytes.decodeToString().startsWith("%PDF-")) pdfStubBitmap else null
+            }
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            activityViewModel.onAuthenticationSucceeded()
+            assertFalse(activityViewModel.uiState.value.isGridView)
+
+            val sourceBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            val pngBytes = ByteArrayOutputStream().use { out ->
+                sourceBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            }
+            sourceBitmap.recycle()
+
+            val imageUri = registerSafDocument("grid-img", "Vault_Card.png", "image/png", pngBytes)
+            val pdfUri = registerSafDocument("grid-pdf", "Deed_Scan.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            activityViewModel.importDocument(imageUri)
+            activityViewModel.importDocument(pdfUri)
+            activityViewModel.saveNote("Grid Memo", "Hardware-backed note preview")
+
+            val imageDoc = activityViewModel.uiState.value.files.first { it.originalName == "Vault_Card.png" }
+            val pdfDoc = activityViewModel.uiState.value.files.first { it.originalName == "Deed_Scan.pdf" }
+            val noteDoc = activityViewModel.uiState.value.files.first { it.isNote }
+
+            // Switch to 2-Column Grid View -> persists and decodes thumbnails in RAM only.
+            activityViewModel.toggleViewMode()
+            assertTrue(activityViewModel.uiState.value.isGridView)
+            assertTrue(repository.isGridViewEnabled())
+
+            activityViewModel.requestGridThumbnail(imageDoc)
+            activityViewModel.requestGridThumbnail(pdfDoc)
+            activityViewModel.requestGridThumbnail(noteDoc)
+
+            assertNotNull(activityViewModel.uiState.value.gridThumbnails[imageDoc.id])
+            assertEquals(pdfStubBitmap, activityViewModel.uiState.value.gridThumbnails[pdfDoc.id])
+            assertEquals("Hardware-backed note preview", activityViewModel.uiState.value.gridNotePreviews[noteDoc.id])
+            assertTrue(viewerEphemeralDir.listFiles().isNullOrEmpty())
+
+            // Open an image directly from Grid View via the zero-leak in-app viewer.
+            activityViewModel.requestOpenDocument(imageDoc.id)
+            assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            activityViewModel.closeDocumentViewer()
+            assertNull(activityViewModel.uiState.value.activeViewerContent)
+
+            // Switch back to List View -> preference persists and thumbnail caches clear.
+            activityViewModel.toggleViewMode()
+            assertFalse(activityViewModel.uiState.value.isGridView)
+            assertFalse(repository.isGridViewEnabled())
+            assertTrue(activityViewModel.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(activityViewModel.uiState.value.gridNotePreviews.isEmpty())
+
+            // Re-enable Grid View and lock -> grid thumbnails & previews are wiped cleanly.
+            activityViewModel.setGridView(true)
+            activityViewModel.requestGridThumbnail(imageDoc)
+            assertFalse(activityViewModel.uiState.value.gridThumbnails.isEmpty())
+            activityViewModel.lockVault()
+            assertFalse(activityViewModel.uiState.value.isUnlocked)
+            assertTrue(activityViewModel.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(activityViewModel.uiState.value.gridNotePreviews.isEmpty())
 
             controller.pause().stop().destroy()
         } finally {

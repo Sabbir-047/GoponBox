@@ -143,6 +143,21 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Returns whether the Home Grid View layout is enabled (`false` by default).
+     */
+    fun isGridViewEnabled(): Boolean =
+        securityPrefs.getBoolean(KEY_GRID_VIEW_ENABLED, false)
+
+    /**
+     * Persists the user's Home Grid / List View preference cleanly across restarts.
+     */
+    fun setGridViewEnabled(enabled: Boolean) {
+        securityPrefs.edit().putBoolean(KEY_GRID_VIEW_ENABLED, enabled).commit()
+    }
+
+    internal fun applicationContext(): Context = appContext
+
+    /**
      * Records a failed vault PIN attempt in the Room break-in audit log and returns the new row ID.
      */
     suspend fun recordFailedPinAttempt(
@@ -667,6 +682,14 @@ class VaultRepository internal constructor(
         }
         buffer.toByteArray()
     }
+
+    /**
+     * Alias delegating to [decryptDocumentBytes] for in-memory preview and thumbnail decoding.
+     */
+    suspend fun readDecryptedBytes(
+        documentId: String,
+        isDecoy: Boolean? = null
+    ): ByteArray = decryptDocumentBytes(documentId, isDecoy)
 
     /**
      * Decrypts a PDF document into a private ephemeral file inside `cacheDir/viewer_ephemeral`
@@ -1280,6 +1303,7 @@ class VaultRepository internal constructor(
         private const val KEY_PANIC_LOCK_ENABLED = "panic_lock_enabled"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         private const val KEY_INTRUDER_SNAP_ENABLED = "intruder_snap_enabled"
+        private const val KEY_GRID_VIEW_ENABLED = "grid_view_enabled"
         private const val MAX_NOTE_TITLE_LENGTH = 120
         private const val MAX_FOLDER_NAME_LENGTH = 48
         private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024
