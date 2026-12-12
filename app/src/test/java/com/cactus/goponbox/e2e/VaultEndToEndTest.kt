@@ -282,11 +282,19 @@ class VaultEndToEndTest {
         assertArrayEquals(firstContent, firstTemp.readBytes())
         assertArrayEquals(secondContent, secondTemp.readBytes())
 
-        // Delete first copy; second copy's DB row, .dat blob, and temp file remain untouched
+        // Soft-delete first copy -> moves to trashedFiles, wipes firstTemp, keeps .dat blob until permanent delete
         viewModel.deleteDocument(first.id)
         assertEquals(listOf(second.id), viewModel.uiState.value.files.map { it.id })
-        assertFalse(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertEquals(listOf(first.id), viewModel.uiState.value.trashedFiles.map { it.id })
         assertFalse(firstTemp.exists())
+        assertTrue(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
+        assertArrayEquals(secondContent, secondTemp.readBytes())
+
+        // Permanently delete trashed first copy -> wipes .dat blob while leaving second untouched
+        viewModel.permanentlyDeleteTrashedFile(first.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, first.encryptedFileName).exists())
         assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
         assertArrayEquals(secondContent, secondTemp.readBytes())
     }
@@ -1481,6 +1489,126 @@ class VaultEndToEndTest {
             assertFalse("Intruder snap encrypted file must remain in primary vault after clearing logs", activityViewModel.uiState.value.files.isEmpty())
             assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
             assertTrue(viewerEphemeralDir.listFiles()?.isEmpty() ?: true)
+
+            controller.pause().stop().destroy()
+        } finally {
+            MainActivity.viewModelFactoryOverride = null
+        }
+    }
+
+    @Test
+    fun localUserProfileRecycleBinIntruderSnapsAndInstantViewerEndToEnd() = runTest(testDispatcher) {
+        MainActivity.viewModelFactoryOverride = VaultViewModel.provideFactory(
+            repository = repository,
+            biometricAuthManager = BiometricAuthManager(),
+            pinSecurityManager = pinSecurityManager,
+            ioDispatcher = testDispatcher
+        )
+        try {
+            val controller = Robolectric.buildActivity(MainActivity::class.java)
+                .create()
+                .start()
+                .resume()
+            val activity = controller.get()
+            val activityViewModel = activity.viewModel
+
+            // 1. Unlock requests Local User Profile dialog cleanly.
+            activityViewModel.onAuthenticationSucceeded(openPinSettings = true)
+            assertTrue(activityViewModel.uiState.value.openPinSettingsRequested)
+            activityViewModel.consumeOpenPinSettingsRequest()
+            assertFalse(activityViewModel.uiState.value.openPinSettingsRequested)
+
+            activityViewModel.setVaultPin("2468", "2468")
+            activityViewModel.setDecoyPin("1357", "1357")
+            activityViewModel.setIntruderSnapEnabled(true)
+
+            // 2. Toggle FLAG_SECURE live from Local User Profile settings.
+            activityViewModel.setScreenProtectionEnabled(false)
+            assertFalse(activityViewModel.uiState.value.isScreenProtectionEnabled)
+            assertEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+            activityViewModel.setScreenProtectionEnabled(true)
+            assertNotEquals(0, activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE)
+
+            // 3. Import document, soft-delete to 30-day Recycle Bin, restore, and permanently delete.
+            val docUri = registerSafDocument("profile-1", "Secret_Contract.txt", "text/plain", "Contract terms".toByteArray())
+            activityViewModel.importDocument(docUri)
+            val doc = activityViewModel.uiState.value.files.single()
+
+            activityViewModel.deleteDocument(doc.id)
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            val trashed = activityViewModel.uiState.value.trashedFiles.single()
+            assertEquals(doc.id, trashed.id)
+            assertEquals(30, VaultRepository.remainingTrashDays(trashed.deletedAt!!))
+            assertTrue(File(vaultBlobsDir, doc.encryptedFileName).exists())
+
+            activityViewModel.restoreTrashedFile(doc.id)
+            assertTrue(activityViewModel.uiState.value.trashedFiles.isEmpty())
+            assertEquals(listOf(doc.id), activityViewModel.uiState.value.files.map { it.id })
+
+            activityViewModel.deleteDocument(doc.id)
+            activityViewModel.permanentlyDeleteTrashedFile(doc.id)
+            assertTrue(activityViewModel.uiState.value.trashedFiles.isEmpty())
+            assertFalse(File(vaultBlobsDir, doc.encryptedFileName).exists())
+
+            // 4. 3 wrong PINs attach intruder snapshot into dedicated "Intruder Snaps" folder & open cleanly.
+            activityViewModel.lockVault()
+            activityViewModel.unlockWithPin("9001")
+            activityViewModel.unlockWithPin("9002")
+            activityViewModel.unlockWithPin("9003")
+            val log3Id = activityViewModel.uiState.value.pendingIntruderCaptureLogId!!
+            val snapPayload = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 9, 8, 7, 0xFF.toByte(), 0xD9.toByte())
+            activityViewModel.onIntruderPhotoCaptured(log3Id, snapPayload.copyOf())
+
+            // Decoy mode cannot view primary break-in logs or primary "Intruder Snaps".
+            activityViewModel.unlockWithPin("1357")
+            assertTrue(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(activityViewModel.uiState.value.breakInLogs.isEmpty())
+            assertTrue(activityViewModel.uiState.value.files.isEmpty())
+            activityViewModel.lockVault()
+
+            // Primary unlock filters media chips & "Intruder Snaps" folder cleanly without leaking virtual tokens.
+            activityViewModel.unlockWithPin("2468")
+            assertFalse(activityViewModel.uiState.value.isDecoySession)
+            assertTrue(VaultRepository.INTRUDER_SNAPS_FOLDER in activityViewModel.uiState.value.availableFolders)
+
+            val videoUri = registerSafDocument("profile-vid", "Brief.mp4", "video/mp4", byteArrayOf(1, 2, 3))
+            val audioUri = registerSafDocument("profile-aud", "Memo.mp3", "audio/mpeg", byteArrayOf(4, 5, 6))
+            val pdfUri = registerSafDocument("profile-pdf", "Deed.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            activityViewModel.importDocument(videoUri)
+            activityViewModel.importDocument(audioUri)
+            activityViewModel.importDocument(pdfUri)
+            activityViewModel.saveNote("Profile Note", "Secret body")
+
+            activityViewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+            assertEquals(1, activityViewModel.uiState.value.filteredFiles.size)
+            assertEquals(VaultRepository.INTRUDER_SNAPS_FOLDER, activityViewModel.uiState.value.filteredFiles.single().folderName)
+
+            val extraDocUri = registerSafDocument("profile-extra", "Receipt.pdf", "application/pdf", "%PDF-rcpt".toByteArray())
+            activityViewModel.importDocument(extraDocUri)
+            val importedExtra = activityViewModel.uiState.value.files.first { it.originalName == "Receipt.pdf" }
+            assertNull("Virtual filter token must not be written into Room", importedExtra.folderName)
+
+            activityViewModel.selectFolderFilter(VaultUiState.VIDEOS_FILTER_TOKEN)
+            assertEquals(listOf("Brief.mp4"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.selectFolderFilter(VaultUiState.AUDIO_FILTER_TOKEN)
+            assertEquals(listOf("Memo.mp3"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+            assertEquals(
+                setOf("Deed.pdf", "Receipt.pdf"),
+                activityViewModel.uiState.value.filteredFiles.map { it.originalName }.toSet()
+            )
+            activityViewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+            assertEquals(listOf("Profile Note"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
+            activityViewModel.selectFolderFilter(VaultRepository.INTRUDER_SNAPS_FOLDER)
+            val snapEntity = activityViewModel.uiState.value.filteredFiles.single()
+            assertEquals(VaultRepository.INTRUDER_SNAPS_FOLDER, snapEntity.folderName)
+
+            activityViewModel.openBreakInSnap(snapEntity.id)
+            assertFalse(activityViewModel.uiState.value.isLoadingPreview)
+            assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            activityViewModel.closeDocumentViewer()
+            assertNull(activityViewModel.uiState.value.activeViewerContent)
 
             controller.pause().stop().destroy()
         } finally {

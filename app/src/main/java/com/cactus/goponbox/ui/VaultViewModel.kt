@@ -64,6 +64,7 @@ class VaultViewModel(
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
     private var cooldownTickerJob: Job? = null
+    private var viewerLoadJob: Job? = null
     private var pendingExportPassphrase: CharArray? = null
 
     init {
@@ -114,6 +115,16 @@ class VaultViewModel(
                 _uiState.update { it.copy(breakInLogs = logs) }
             }
         }
+        val trashedAccessFlow = uiState
+            .map { it.isUnlocked to it.isDecoySession }
+            .distinctUntilChanged()
+        viewModelScope.launch {
+            trashedAccessFlow.flatMapLatest { (unlocked, isDecoy) ->
+                if (unlocked) repository.observeTrashedFiles(isDecoy) else flowOf(emptyList())
+            }.collect { trashed ->
+                _uiState.update { it.copy(trashedFiles = trashed) }
+            }
+        }
         refreshPinState()
     }
 
@@ -124,7 +135,7 @@ class VaultViewModel(
         files: List<VaultFileEntity>,
         isDecoy: Boolean
     ): String? {
-        if (selectedFolder == null || selectedFolder == VaultUiState.NOTES_FILTER_TOKEN) {
+        if (selectedFolder == null || VaultUiState.isVirtualFilterToken(selectedFolder)) {
             return selectedFolder
         }
         val existsInVault = selectedFolder in persistedFolders ||
@@ -188,6 +199,13 @@ class VaultViewModel(
                     manager.resetFailedAttempts()
                 }
                 refreshPinState()
+            }
+            try {
+                repository.purgeExpiredTrash()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                0
             }
             if (!isDecoySession) {
                 val recoveredCount = try {
@@ -777,6 +795,8 @@ class VaultViewModel(
      */
     fun lockVault() {
         val previousViewer = _uiState.value.activeViewerContent
+        viewerLoadJob?.cancel()
+        viewerLoadJob = null
         pendingExportPassphrase?.fill('\u0000')
         pendingExportPassphrase = null
         cooldownTickerJob?.cancel()
@@ -798,6 +818,8 @@ class VaultViewModel(
                 isBackingUp = false,
                 isRestoringBackup = false,
                 activeFileId = null,
+                isLoadingPreview = false,
+                loadingPreviewDocument = null,
                 activeViewerContent = null,
                 errorMessage = null,
                 statusMessage = null,
@@ -810,6 +832,7 @@ class VaultViewModel(
                 pendingBackupImportPicker = false,
                 pendingBackupImportUri = null,
                 pendingIntruderCaptureLogId = null,
+                trashedFiles = emptyList(),
                 showPrivateCamera = false,
                 isCapturingPrivatePhoto = false
             )
@@ -1005,7 +1028,7 @@ class VaultViewModel(
         }
         val initialFolder = defaultFolder
             ?.trim()
-            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         _uiState.update {
             it.copy(
                 noteEditorState = NoteEditorState(folderName = initialFolder),
@@ -1102,6 +1125,9 @@ class VaultViewModel(
         }
 
         val isDecoySession = _uiState.value.isDecoySession
+        val safeFolderName = folderName
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
@@ -1111,9 +1137,9 @@ class VaultViewModel(
                 )
             }
             val result = if (documentId != null) {
-                repository.updateEncryptedNote(documentId, title, content, folderName, isDecoy = isDecoySession)
+                repository.updateEncryptedNote(documentId, title, content, safeFolderName, isDecoy = isDecoySession)
             } else {
-                repository.createEncryptedNote(title, content, folderName, isDecoy = isDecoySession)
+                repository.createEncryptedNote(title, content, safeFolderName, isDecoy = isDecoySession)
             }
             result.fold(
                 onSuccess = { savedEntity ->
@@ -1174,13 +1200,17 @@ class VaultViewModel(
             return
         }
 
-        val isDecoySession = _uiState.value.isDecoySession
+        val currentState = _uiState.value
+        val isDecoySession = currentState.isDecoySession
+        val inheritedFolder = currentState.selectedFolder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isImporting = true, errorMessage = null, statusMessage = null)
             }
             try {
-                val result = repository.importDocument(uri, isDecoy = isDecoySession)
+                val result = repository.importDocument(uri, isDecoy = isDecoySession, folderName = inheritedFolder)
                 result.fold(
                     onSuccess = { outcome ->
                         val name = outcome.document.originalName
@@ -1375,17 +1405,20 @@ class VaultViewModel(
 
         val isDecoySession = _uiState.value.isDecoySession
         val previousViewer = _uiState.value.activeViewerContent
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    activeFileId = fileId,
-                    activeViewerContent = null,
-                    errorMessage = null,
-                    statusMessage = null
-                )
-            }
-            previousViewer?.dispose()
+        viewerLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeFileId = fileId,
+                isLoadingPreview = true,
+                loadingPreviewDocument = targetEntity,
+                activeViewerContent = null,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+        previousViewer?.dispose()
 
+        viewerLoadJob = viewModelScope.launch {
             try {
                 val viewerContent: VaultViewerContent = when (
                     val format = classifyViewerFormat(targetEntity.mimeType, targetEntity.originalName)
@@ -1428,16 +1461,26 @@ class VaultViewModel(
                 _uiState.update {
                     it.copy(
                         activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null,
                         activeViewerContent = viewerContent
                     )
                 }
             } catch (e: CancellationException) {
-                _uiState.update { it.copy(activeFileId = null) }
+                _uiState.update {
+                    it.copy(
+                        activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null
+                    )
+                }
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null,
                         activeViewerContent = null,
                         errorMessage = t.message ?: "Failed to decrypt document."
                     )
@@ -1451,9 +1494,18 @@ class VaultViewModel(
      * ephemeral PDF file immediately.
      */
     fun closeDocumentViewer() {
-        val currentViewer = _uiState.value.activeViewerContent ?: return
-        _uiState.update { it.copy(activeViewerContent = null) }
-        currentViewer.dispose()
+        viewerLoadJob?.cancel()
+        viewerLoadJob = null
+        val currentViewer = _uiState.value.activeViewerContent
+        _uiState.update {
+            it.copy(
+                activeFileId = null,
+                isLoadingPreview = false,
+                loadingPreviewDocument = null,
+                activeViewerContent = null
+            )
+        }
+        currentViewer?.dispose()
         viewModelScope.launch {
             repository.clearViewerEphemeralFiles()
         }
@@ -1536,12 +1588,109 @@ class VaultViewModel(
                 onSuccess = {
                     val label = targetName?.let { "\"$it\"" } ?: "Document"
                     _uiState.update {
-                        it.copy(statusMessage = "Deleted $label from vault.")
+                        it.copy(statusMessage = "Moved $label to Recycle Bin (30-day retention).")
                     }
                 },
                 onFailure = { error ->
                     _uiState.update {
                         it.copy(errorMessage = error.message ?: "Failed to delete document.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Restores [fileId] from the Recycle Bin back into active vault items, strictly scoped to the
+     * active session mode (`isDecoySession`).
+     */
+    fun restoreTrashedFile(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before restoring items.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.restoreFromTrash(fileId, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = { restored ->
+                    _uiState.update {
+                        it.copy(statusMessage = "Restored \"${restored.originalName}\" from Recycle Bin.")
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to restore item from Recycle Bin.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Permanently destroys the encrypted blob and metadata for trashed item [fileId] inside the
+     * active session mode (`isDecoySession`).
+     */
+    fun permanentlyDeleteTrashedFile(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before deleting items.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        val targetName = _uiState.value.trashedFiles.firstOrNull { it.id == fileId }?.originalName
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.permanentlyDeleteFile(fileId, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = {
+                    val label = targetName?.let { "\"$it\"" } ?: "Item"
+                    _uiState.update {
+                        it.copy(statusMessage = "Permanently deleted $label.")
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to permanently delete item.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Permanently empties all trashed items in the active session mode (`isDecoySession`).
+     */
+    fun emptyTrash() {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before emptying Recycle Bin.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.emptyTrash(isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = { deletedCount ->
+                    val message = if (deletedCount == 0) {
+                        "Recycle Bin is already empty."
+                    } else {
+                        "Permanently removed $deletedCount item${if (deletedCount == 1) "" else "s"} from Recycle Bin."
+                    }
+                    _uiState.update { it.copy(statusMessage = message) }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to empty Recycle Bin.")
                     }
                 }
             )
@@ -1862,7 +2011,7 @@ class VaultViewModel(
 
         val inheritedFolder = state.selectedFolder
             ?.trim()
-            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         val isDecoySession = state.isDecoySession
         val fileName = PrivateCameraCapture.createTimestampedFileName()
 

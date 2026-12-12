@@ -26,7 +26,9 @@ import javax.crypto.SecretKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -324,7 +326,14 @@ class VaultViewModelTest {
         val stored = viewModel.uiState.value.files.single()
         viewModel.deleteDocument(stored.id)
 
+        // Soft-delete moves item to trashedFiles while keeping the encrypted .dat blob intact.
         assertTrue(viewModel.uiState.value.files.isEmpty())
+        assertEquals(listOf(stored.id), viewModel.uiState.value.trashedFiles.map { it.id })
+        assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
+
+        // Permanent deletion wipes both trashed entry and encrypted .dat blob.
+        viewModel.permanentlyDeleteTrashedFile(stored.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
         assertFalse(File(vaultBlobsDir, stored.encryptedFileName).exists())
     }
 
@@ -909,6 +918,208 @@ class VaultViewModelTest {
         viewModel.clearBreakInLogs()
         assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
         viewModel.setCalculatorDisguiseEnabled(false)
+    }
+
+    @Test
+    fun recycleBinRestorePermanentDeleteEmptyTrashDecoyIsolationAndUnlockAutoPurge() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1234", "1234")
+        viewModel.setDecoyPin("9876", "9876")
+
+        // Create primary items and a decoy item.
+        viewModel.createFolder("Contracts")
+        viewModel.saveNote(title = "PrimaryDoc", content = "Primary Secret", folderName = "Contracts")
+        viewModel.saveNote(title = "SecondDoc", content = "Keep Or Empty", folderName = null)
+        val primaryDoc = viewModel.uiState.value.files.first { it.originalName == "PrimaryDoc" }
+        val secondDoc = viewModel.uiState.value.files.first { it.originalName == "SecondDoc" }
+
+        // Soft-delete PrimaryDoc -> moves to trashedFiles, then restore back cleanly.
+        viewModel.deleteDocument(primaryDoc.id)
+        assertEquals(listOf(secondDoc.id), viewModel.uiState.value.files.map { it.id })
+        assertEquals(listOf(primaryDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        viewModel.restoreTrashedFile(primaryDoc.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertEquals(setOf(primaryDoc.id, secondDoc.id), viewModel.uiState.value.files.map { it.id }.toSet())
+
+        // Re-trash both primary items, then switch to Decoy session -> primary trashedFiles must stay isolated.
+        viewModel.deleteDocument(primaryDoc.id)
+        viewModel.deleteDocument(secondDoc.id)
+        assertEquals(2, viewModel.uiState.value.trashedFiles.size)
+
+        viewModel.lockVault()
+        assertTrue("lockVault() must clear trashedFiles from UI state", viewModel.uiState.value.trashedFiles.isEmpty())
+
+        viewModel.unlockWithPin("9876")
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue("Decoy session must not see primary trashedFiles", viewModel.uiState.value.trashedFiles.isEmpty())
+
+        viewModel.saveNote(title = "DecoyTrashItem", content = "Decoy", folderName = null)
+        val decoyDoc = viewModel.uiState.value.files.single()
+        viewModel.deleteDocument(decoyDoc.id)
+        assertEquals(listOf(decoyDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+
+        // Cross-mode permanent delete must fail silently / keep primary trash untouched.
+        viewModel.permanentlyDeleteTrashedFile(primaryDoc.id)
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        // Empty decoy trash leaves primary trashed items intact.
+        viewModel.emptyTrash()
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, decoyDoc.encryptedFileName).exists())
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        // Mark PrimaryDoc as expired (>30 days old) and unlock primary -> auto-purged automatically on unlock.
+        val expiredDeletedAt = System.currentTimeMillis() - (VaultRepository.TRASH_RETENTION_MILLIS + 10_000L)
+        database.vaultDao().updateDeletedAt(primaryDoc.id, expiredDeletedAt)
+
+        viewModel.lockVault()
+        viewModel.unlockWithPin("1234")
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertFalse("Expired trashed blob must be auto-purged on unlock", File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+        assertEquals(listOf(secondDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+
+        // Empty remaining primary trash.
+        viewModel.emptyTrash()
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, secondDoc.encryptedFileName).exists())
+    }
+
+    @Test
+    fun requestOpenDocumentShowsInstantLoadingPreviewAndCancelsCleanlyOnCloseOrLock() = runTest {
+        val pausedIoDispatcher = StandardTestDispatcher(testScheduler)
+        val slowRepo = VaultRepository(
+            context = context,
+            vaultDao = database.vaultDao(),
+            cryptoEngine = cryptoEngine,
+            ioDispatcher = pausedIoDispatcher,
+            fileUriResolver = { file -> Uri.fromFile(file) }
+        )
+        val slowStore = ViewModelStore()
+        try {
+            val slowVm = ViewModelProvider(
+                slowStore,
+                VaultViewModel.provideFactory(
+                    repository = slowRepo,
+                    biometricAuthManager = BiometricAuthManager(),
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = pausedIoDispatcher
+                )
+            )[VaultViewModel::class.java]
+
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+            val savedImage = slowRepo.importDecryptedBytes(
+                originalName = "HighRes_Photo.png",
+                mimeType = "image/png",
+                payload = pngBytes
+            )
+            slowVm.onAuthenticationSucceeded()
+            advanceUntilIdle()
+
+            // Immediately upon tapping a document, preview loading opens synchronously before IO finishes.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            assertEquals(savedImage.id, slowVm.uiState.value.loadingPreviewDocument?.id)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+
+            // Advancing IO completes decryption and populates activeViewerContent cleanly.
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertTrue(slowVm.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            slowVm.closeDocumentViewer()
+
+            // Cancelling while still decrypting cleanly resets loading state without surfacing stale viewer.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            slowVm.closeDocumentViewer()
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+
+            // Locking vault mid-load also cancels cleanly and wipes loading state.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            slowVm.lockVault()
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isUnlocked)
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+        } finally {
+            slowStore.clear()
+        }
+    }
+
+    @Test
+    fun mediaFilterChipsFilterByMimeTypeAndNeverWriteVirtualTokensToRoom() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.NOTES_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.IMAGES_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.VIDEOS_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.AUDIO_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.DOCUMENTS_FILTER_TOKEN))
+        assertFalse(VaultUiState.isVirtualFilterToken(null))
+        assertFalse(VaultUiState.isVirtualFilterToken("Trips"))
+
+        val imageUri = registerSafDocument("Photo.jpg", "image/jpeg", byteArrayOf(1, 2, 3))
+        val videoUri = registerSafDocument("Clip.mp4", "video/mp4", byteArrayOf(4, 5, 6))
+        val audioUri = registerSafDocument("VoiceMemo.mp3", "audio/mpeg", byteArrayOf(7, 8, 9))
+        val pdfUri = registerSafDocument("Tax2026.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+
+        viewModel.importDocument(imageUri)
+        viewModel.importDocument(videoUri)
+        viewModel.importDocument(audioUri)
+        viewModel.importDocument(pdfUri)
+        viewModel.saveNote("Wallet Seed", "word1 word2")
+
+        viewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+        assertEquals(VaultUiState.IMAGES_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Photo.jpg"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.VIDEOS_FILTER_TOKEN)
+        assertEquals(VaultUiState.VIDEOS_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Clip.mp4"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.AUDIO_FILTER_TOKEN)
+        assertEquals(VaultUiState.AUDIO_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("VoiceMemo.mp3"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+        assertEquals(VaultUiState.DOCUMENTS_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Tax2026.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        assertEquals(VaultUiState.NOTES_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Wallet Seed"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        // Selecting a virtual media chip must NEVER write virtual tokens into Room.
+        viewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+        viewModel.openNewNoteEditor()
+        assertNull(viewModel.uiState.value.noteEditorState?.folderName)
+        viewModel.saveNote("Virtual Filter Note", "Safe content", folderName = VaultUiState.IMAGES_FILTER_TOKEN)
+        viewModel.saveCapturedPrivatePhoto(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 5, 6, 0xFF.toByte(), 0xD9.toByte()))
+        val extraImageUri = registerSafDocument("Scan.png", "image/png", byteArrayOf(9, 10, 11))
+        viewModel.importDocument(extraImageUri)
+
+        val storedNote = viewModel.uiState.value.files.first { it.originalName == "Virtual Filter Note" }
+        val storedScan = viewModel.uiState.value.files.first { it.originalName == "Scan.png" }
+        val storedCapture = viewModel.uiState.value.files.first { it.originalName.startsWith("Private_Photo_") }
+        assertNull(storedNote.folderName)
+        assertNull(storedScan.folderName)
+        assertNull(storedCapture.folderName)
+        assertFalse(VaultUiState.IMAGES_FILTER_TOKEN in viewModel.uiState.value.availableFolders)
+
+        // Selecting a real folder is still inherited cleanly on import.
+        viewModel.createFolder("Trips")
+        viewModel.selectFolderFilter("Trips")
+        val ticketUri = registerSafDocument("Ticket.pdf", "application/pdf", "%PDF-ticket".toByteArray())
+        viewModel.importDocument(ticketUri)
+        val storedTicket = viewModel.uiState.value.files.first { it.originalName == "Ticket.pdf" }
+        assertEquals("Trips", storedTicket.folderName)
     }
 
     class TestDocumentProvider : ContentProvider() {

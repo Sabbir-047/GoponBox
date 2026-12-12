@@ -1,7 +1,6 @@
 package com.cactus.goponbox.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
@@ -75,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -86,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.cactus.goponbox.data.db.VaultFileEntity
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -99,12 +100,15 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InAppDocumentViewer(
-    content: VaultViewerContent,
+    content: VaultViewerContent?,
+    loadingDocument: VaultFileEntity? = null,
+    isLoadingPreview: Boolean = false,
     onClose: () -> Unit,
     onLockVault: () -> Unit,
     onOpenExternally: (String) -> Unit,
     onEditNote: () -> Unit = {}
 ) {
+    val displayDoc = content?.document ?: loadingDocument ?: return
     BackHandler(enabled = true, onBack = onClose)
 
     Scaffold(
@@ -123,23 +127,23 @@ fun InAppDocumentViewer(
                 title = {
                     Column {
                         Text(
-                            text = content.document.originalName,
+                            text = displayDoc.originalName,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        val folderSegment = content.document.folderName
+                        val folderSegment = displayDoc.folderName
                             ?.takeIf { it.isNotBlank() }
                             ?.let { " • $it" }
                             .orEmpty()
-                        val typeSegment = if (content.document.isNote) {
+                        val typeSegment = if (displayDoc.isNote) {
                             "Encrypted Note"
                         } else {
-                            content.document.mimeType
+                            displayDoc.mimeType
                         }
                         Text(
-                            text = "$typeSegment$folderSegment • ${formatReadableSize(content.document.fileSizeBytes)}",
+                            text = "$typeSegment$folderSegment • ${formatReadableSize(displayDoc.fileSizeBytes)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -148,7 +152,7 @@ fun InAppDocumentViewer(
                     }
                 },
                 actions = {
-                    if (content.document.isNote) {
+                    if (content != null && displayDoc.isNote) {
                         TextButton(onClick = onEditNote) {
                             Icon(
                                 imageVector = Icons.Rounded.Edit,
@@ -180,21 +184,36 @@ fun InAppDocumentViewer(
                 .padding(innerPadding)
                 .navigationBarsPadding()
         ) {
-            when (content) {
-                is VaultViewerContent.ImageContent -> InMemoryImageViewer(content)
-                is VaultViewerContent.PdfContent -> EphemeralPdfViewer(
-                    content = content,
-                    onOpenExternally = onOpenExternally
-                )
-                is VaultViewerContent.TextContent -> InMemoryTextViewer(content)
-                is VaultViewerContent.MediaContent -> InMemoryMediaViewer(
-                    content = content,
-                    onOpenExternally = onOpenExternally
-                )
-                is VaultViewerContent.UnsupportedContent -> UnsupportedFormatPreviewCard(
-                    content = content,
-                    onOpenExternally = onOpenExternally
-                )
+            if (isLoadingPreview || content == null) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = "Decrypting in memory...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                when (content) {
+                    is VaultViewerContent.ImageContent -> InMemoryImageViewer(content)
+                    is VaultViewerContent.PdfContent -> EphemeralPdfViewer(
+                        content = content,
+                        onOpenExternally = onOpenExternally
+                    )
+                    is VaultViewerContent.TextContent -> InMemoryTextViewer(content)
+                    is VaultViewerContent.MediaContent -> InMemoryMediaViewer(
+                        content = content,
+                        onOpenExternally = onOpenExternally
+                    )
+                    is VaultViewerContent.UnsupportedContent -> UnsupportedFormatPreviewCard(
+                        content = content,
+                        onOpenExternally = onOpenExternally
+                    )
+                }
             }
         }
     }
@@ -202,19 +221,41 @@ fun InAppDocumentViewer(
 
 @Composable
 private fun InMemoryImageViewer(content: VaultViewerContent.ImageContent) {
-    val decodedBitmap = remember(content) {
-        runCatching {
-            BitmapFactory.decodeByteArray(content.bytes, 0, content.bytes.size)?.asImageBitmap()
-        }.getOrNull()
+    var decodedBitmap by remember(content) { mutableStateOf<ImageBitmap?>(null) }
+    var isDecoding by remember(content) { mutableStateOf(true) }
+
+    LaunchedEffect(content) {
+        isDecoding = true
+        val bitmap = withContext(Dispatchers.Default) {
+            runCatching {
+                MediaDecodeOptimizer.decodeSampledBitmap(content.bytes)?.asImageBitmap()
+            }.getOrNull()
+        }
+        decodedBitmap = bitmap
+        isDecoding = false
     }
 
     DisposableEffect(content) {
         onDispose {
+            decodedBitmap = null
             content.bytes.fill(0)
         }
     }
 
-    if (decodedBitmap == null) {
+    if (isDecoding) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        }
+        return
+    }
+
+    val readyBitmap = decodedBitmap
+    if (readyBitmap == null) {
         ViewerMessageState(
             title = "Unable to decode image",
             subtitle = "The image bytes could not be decoded as a supported bitmap format."
@@ -251,7 +292,7 @@ private fun InMemoryImageViewer(content: VaultViewerContent.ImageContent) {
         contentAlignment = Alignment.Center
     ) {
         Image(
-            bitmap = decodedBitmap,
+            bitmap = readyBitmap,
             contentDescription = content.document.originalName,
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -296,16 +337,15 @@ private fun EphemeralPdfViewer(
     }
     val renderer = rendererResult.getOrNull()
 
-    DisposableEffect(content) {
-        onDispose {
-            synchronized(pdfLock) {
-                runCatching { renderer?.close() }
-                content.ephemeralSession.close()
+    if (renderer == null || renderer.pageCount <= 0) {
+        DisposableEffect(content) {
+            onDispose {
+                synchronized(pdfLock) {
+                    runCatching { renderer?.close() }
+                    content.ephemeralSession.close()
+                }
             }
         }
-    }
-
-    if (renderer == null || renderer.pageCount <= 0) {
         UnsupportedFormatPreviewCard(
             content = VaultViewerContent.UnsupportedContent(content.document),
             titleOverride = "Unable to render PDF in-app",
@@ -322,6 +362,16 @@ private fun EphemeralPdfViewer(
     var isRendering by remember(content) { mutableStateOf(true) }
     var scale by remember(content) { mutableFloatStateOf(1f) }
     var offset by remember(content) { mutableStateOf(Offset.Zero) }
+
+    DisposableEffect(content) {
+        onDispose {
+            renderedBitmap = null
+            synchronized(pdfLock) {
+                runCatching { renderer?.close() }
+                content.ephemeralSession.close()
+            }
+        }
+    }
 
     LaunchedEffect(renderer, pageIndex) {
         isRendering = true
@@ -393,6 +443,9 @@ private fun EphemeralPdfViewer(
                             translationY = offset.y
                         )
                 )
+                if (isRendering) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
             } else if (isRendering) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             } else {

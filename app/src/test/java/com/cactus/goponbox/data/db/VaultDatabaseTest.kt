@@ -442,5 +442,92 @@ class VaultDatabaseTest {
             context.deleteDatabase(v5DbName)
         }
     }
+
+    @Test
+    fun migration6To7PreservesExistingDataAndSupportsRecycleBinQueries() = runTest {
+        val v6DbName = "migration_test_v6_vault.db"
+        context.deleteDatabase(v6DbName)
+        val v6File = context.getDatabasePath(v6DbName)
+        v6File.parentFile?.mkdirs()
+
+        SQLiteDatabase.openOrCreateDatabase(v6File, null).use { sqlDb ->
+            sqlDb.execSQL(
+                """
+                CREATE TABLE vault_files (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    originalName TEXT NOT NULL,
+                    mimeType TEXT NOT NULL,
+                    encryptedFileName TEXT NOT NULL,
+                    fileSizeBytes INTEGER NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    sourceUri TEXT DEFAULT NULL,
+                    folderName TEXT DEFAULT NULL,
+                    isNote INTEGER NOT NULL DEFAULT 0,
+                    isDecoy INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
+            )
+            sqlDb.execSQL(
+                "CREATE TABLE vault_folders (name TEXT NOT NULL PRIMARY KEY, createdAt INTEGER NOT NULL)"
+            )
+            sqlDb.execSQL(
+                "CREATE TABLE break_in_logs (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, timestamp INTEGER NOT NULL, consecutiveFailures INTEGER NOT NULL, triggeredLockout INTEGER NOT NULL, vaultFileId TEXT)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_folders (name, createdAt) VALUES ('Legal', 1700001000000)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_files (id, originalName, mimeType, encryptedFileName, fileSizeBytes, createdAt, sourceUri, folderName, isNote, isDecoy) " +
+                    "VALUES ('v6-real', 'Will.pdf', 'application/pdf', 'v6-real.dat', 2048, 1700001000000, NULL, 'Legal', 0, 0)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO vault_files (id, originalName, mimeType, encryptedFileName, fileSizeBytes, createdAt, sourceUri, folderName, isNote, isDecoy) " +
+                    "VALUES ('v6-decoy', 'Recipe.txt', 'text/plain', 'v6-decoy.dat', 42, 1700001005000, NULL, 'Kitchen', 1, 1)"
+            )
+            sqlDb.execSQL(
+                "INSERT INTO break_in_logs (timestamp, consecutiveFailures, triggeredLockout, vaultFileId) " +
+                    "VALUES (1700001010000, 3, 0, NULL)"
+            )
+            sqlDb.version = 6
+        }
+
+        val migratedFromV6 = Room.databaseBuilder(context, VaultDatabase::class.java, v6DbName)
+            .addMigrations(*VaultDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val migratedDao = migratedFromV6.vaultDao()
+            val realRow = migratedDao.getFileById("v6-real")
+            val decoyRow = migratedDao.getFileById("v6-decoy")
+            assertNotNull(realRow)
+            assertNotNull(decoyRow)
+            assertNull(realRow?.deletedAt)
+            assertNull(decoyRow?.deletedAt)
+            assertEquals(1, migratedDao.observeBreakInLogs().first().size)
+
+            // Moving v6-real and v6-decoy to trash hides them from active lists and scopes trashed lists cleanly.
+            migratedDao.updateDeletedAt("v6-real", 10_000L)
+            migratedDao.updateDeletedAt("v6-decoy", 20_000L)
+            assertTrue(migratedDao.observeFilesByMode(isDecoy = false).first().isEmpty())
+            assertTrue(migratedDao.observeFilesByMode(isDecoy = true).first().isEmpty())
+            assertEquals(listOf("v6-real"), migratedDao.observeTrashedFiles(isDecoy = false).first().map { it.id })
+            assertEquals(listOf("v6-decoy"), migratedDao.observeTrashedFiles(isDecoy = true).first().map { it.id })
+            assertTrue(migratedDao.observeFolderNames(isDecoy = true).first().isEmpty())
+
+            // Both trashed rows remain in getAllTrackedBlobIds so orphan recovery skips them.
+            assertEquals(setOf("v6-real", "v6-decoy"), migratedDao.getAllTrackedBlobIds().toSet())
+
+            // Expiry cutoff query returns only items deleted on or before cutoff.
+            assertEquals(listOf("v6-real"), migratedDao.getExpiredTrashedFiles(15_000L).map { it.id })
+
+            // Clearing deletedAt restores item back into active queries.
+            migratedDao.updateDeletedAt("v6-real", null)
+            assertEquals(listOf("v6-real"), migratedDao.observeFilesByMode(isDecoy = false).first().map { it.id })
+            assertTrue(migratedDao.observeTrashedFiles(isDecoy = false).first().isEmpty())
+        } finally {
+            migratedFromV6.close()
+            context.deleteDatabase(v6DbName)
+        }
+    }
 }
 
