@@ -114,6 +114,16 @@ class VaultViewModel(
                 _uiState.update { it.copy(breakInLogs = logs) }
             }
         }
+        val trashedAccessFlow = uiState
+            .map { it.isUnlocked to it.isDecoySession }
+            .distinctUntilChanged()
+        viewModelScope.launch {
+            trashedAccessFlow.flatMapLatest { (unlocked, isDecoy) ->
+                if (unlocked) repository.observeTrashedFiles(isDecoy) else flowOf(emptyList())
+            }.collect { trashed ->
+                _uiState.update { it.copy(trashedFiles = trashed) }
+            }
+        }
         refreshPinState()
     }
 
@@ -188,6 +198,13 @@ class VaultViewModel(
                     manager.resetFailedAttempts()
                 }
                 refreshPinState()
+            }
+            try {
+                repository.purgeExpiredTrash()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                0
             }
             if (!isDecoySession) {
                 val recoveredCount = try {
@@ -810,6 +827,7 @@ class VaultViewModel(
                 pendingBackupImportPicker = false,
                 pendingBackupImportUri = null,
                 pendingIntruderCaptureLogId = null,
+                trashedFiles = emptyList(),
                 showPrivateCamera = false,
                 isCapturingPrivatePhoto = false
             )
@@ -1536,12 +1554,109 @@ class VaultViewModel(
                 onSuccess = {
                     val label = targetName?.let { "\"$it\"" } ?: "Document"
                     _uiState.update {
-                        it.copy(statusMessage = "Deleted $label from vault.")
+                        it.copy(statusMessage = "Moved $label to Recycle Bin (30-day retention).")
                     }
                 },
                 onFailure = { error ->
                     _uiState.update {
                         it.copy(errorMessage = error.message ?: "Failed to delete document.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Restores [fileId] from the Recycle Bin back into active vault items, strictly scoped to the
+     * active session mode (`isDecoySession`).
+     */
+    fun restoreTrashedFile(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before restoring items.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.restoreFromTrash(fileId, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = { restored ->
+                    _uiState.update {
+                        it.copy(statusMessage = "Restored \"${restored.originalName}\" from Recycle Bin.")
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to restore item from Recycle Bin.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Permanently destroys the encrypted blob and metadata for trashed item [fileId] inside the
+     * active session mode (`isDecoySession`).
+     */
+    fun permanentlyDeleteTrashedFile(fileId: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before deleting items.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        val targetName = _uiState.value.trashedFiles.firstOrNull { it.id == fileId }?.originalName
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.permanentlyDeleteFile(fileId, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = {
+                    val label = targetName?.let { "\"$it\"" } ?: "Item"
+                    _uiState.update {
+                        it.copy(statusMessage = "Permanently deleted $label.")
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to permanently delete item.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Permanently empties all trashed items in the active session mode (`isDecoySession`).
+     */
+    fun emptyTrash() {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before emptying Recycle Bin.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.emptyTrash(isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = { deletedCount ->
+                    val message = if (deletedCount == 0) {
+                        "Recycle Bin is already empty."
+                    } else {
+                        "Permanently removed $deletedCount item${if (deletedCount == 1) "" else "s"} from Recycle Bin."
+                    }
+                    _uiState.update { it.copy(statusMessage = message) }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to empty Recycle Bin.")
                     }
                 }
             )

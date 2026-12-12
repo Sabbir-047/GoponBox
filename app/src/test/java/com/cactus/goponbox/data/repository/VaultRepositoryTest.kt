@@ -17,7 +17,9 @@ import com.cactus.goponbox.data.db.VaultDao
 import com.cactus.goponbox.data.db.VaultDatabase
 import com.cactus.goponbox.security.CryptoEngine
 import com.cactus.goponbox.security.KeystoreManager
+import com.cactus.goponbox.security.VaultBackupManager
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -176,11 +178,11 @@ class VaultRepositoryTest {
     }
 
     @Test
-    fun deleteVaultFileRemovesDbRowEncryptedBlobAndTempFile() = runTest {
+    fun deleteVaultFileSoftDeletesToTrashPreservingBlobUntilPermanentDelete() = runTest {
         val payload = "Delete target payload".toByteArray(Charsets.UTF_8)
         val entity = repository.importFromUri(createSourceUri("delete_me.txt", payload)).getOrThrow()
 
-        // Also materialize a temp decrypted file so delete must clean all three locations
+        // Also materialize a temp decrypted file so soft-delete cleans plaintext cache while preserving .dat blob.
         assertTrue(repository.prepareTempDecryptedUri(entity.id).isSuccess)
 
         val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
@@ -191,9 +193,18 @@ class VaultRepositoryTest {
         val deleteResult = repository.deleteVaultFile(entity.id)
         assertTrue(deleteResult.isSuccess)
 
+        val trashedRow = vaultDao.getFileById(entity.id)
+        assertNotNull(trashedRow)
+        assertNotNull(trashedRow?.deletedAt)
+        assertTrue(repository.observeVaultFiles().first().isEmpty())
+        assertEquals(listOf(entity.id), repository.observeTrashedFiles().first().map { it.id })
+        assertTrue("Encrypted .dat blob must remain while item is in Recycle Bin", blobFile.exists())
+        assertFalse("Temp decrypted file must be deleted on move to trash", tempFile.exists())
+
+        val permResult = repository.permanentlyDeleteFile(entity.id, isDecoy = false)
+        assertTrue(permResult.isSuccess)
         assertNull(vaultDao.getFileById(entity.id))
-        assertFalse("Encrypted .dat blob must be deleted", blobFile.exists())
-        assertFalse("Temp decrypted file must be deleted", tempFile.exists())
+        assertFalse("Encrypted .dat blob must be deleted on permanent delete", blobFile.exists())
     }
 
     @Test
@@ -671,7 +682,9 @@ class VaultRepositoryTest {
         val snapDoc = attachResult.getOrThrow()
         assertTrue(Regex("""^Intruder_Snap_\d{8}_\d{6}\.jpg$""").matches(snapDoc.originalName))
         assertEquals("image/jpeg", snapDoc.mimeType)
+        assertEquals(VaultRepository.INTRUDER_SNAPS_FOLDER, snapDoc.folderName)
         assertFalse("Intruder snap must belong strictly to primary vault", snapDoc.isDecoy)
+        assertTrue(VaultRepository.INTRUDER_SNAPS_FOLDER in repository.observeFolderNames(isDecoy = false).first())
         assertArrayEquals(jpegBytes, repository.decryptDocumentBytes(snapDoc.id, isDecoy = false))
         assertTrue(repository.getVaultFilesSnapshot(isDecoy = true).isEmpty())
         assertTrue(tempDecryptedDir.listFiles()?.isEmpty() ?: true)
@@ -684,6 +697,86 @@ class VaultRepositoryTest {
         assertTrue(repository.observeBreakInLogs().first().isEmpty())
         // Clearing audit logs preserves the captured encrypted snapshot in the vault.
         assertEquals(listOf(snapDoc.id), repository.getVaultFilesSnapshot(isDecoy = false).map { it.id })
+    }
+
+    @Test
+    fun recycleBinRetentionRestorePurgeOrphanExclusionDecoyIsolationAndBackupExclusion() = runTest {
+        val now = 2_000_000_000_000L
+        assertEquals(30, VaultRepository.remainingTrashDays(deletedAt = now, now = now))
+        assertEquals(30, VaultRepository.remainingTrashDays(deletedAt = now + 5_000L, now = now))
+        assertEquals(1, VaultRepository.remainingTrashDays(deletedAt = now - 29L * VaultRepository.MILLIS_PER_DAY - 1L, now = now))
+        assertEquals(0, VaultRepository.remainingTrashDays(deletedAt = now - VaultRepository.TRASH_RETENTION_MILLIS, now = now))
+        assertEquals(0, VaultRepository.remainingTrashDays(deletedAt = now - VaultRepository.TRASH_RETENTION_MILLIS - 10_000L, now = now))
+
+        // Import active items and folder, plus decoy item.
+        val activeEntity = repository.importFromUri(
+            uri = createSourceUri("Active_Tax.pdf", "%PDF-1.4\nActive".toByteArray()),
+            displayNameOverride = "Active_Tax.pdf"
+        ).getOrThrow()
+        val trashedRestoreEntity = repository.importFromUri(
+            uri = createSourceUri("Restore_Me.txt", "Restore payload".toByteArray()),
+            displayNameOverride = "Restore_Me.txt"
+        ).getOrThrow()
+        repository.updateItemFolder(trashedRestoreEntity.id, "Medical", isDecoy = false).getOrThrow()
+
+        val decoyEntity = repository.createEncryptedNote(
+            title = "DecoyTrash",
+            content = "Decoy note",
+            isDecoy = true
+        ).getOrThrow()
+
+        // Move to trash -> verify folder restoration even if folder row was dropped from vault_folders.
+        assertTrue(repository.moveToTrash(trashedRestoreEntity.id, isDecoy = false, deletedAt = now - 1_000L).isSuccess)
+        database.openHelper.writableDatabase.execSQL("DELETE FROM vault_folders WHERE name = 'Medical'")
+        assertFalse("Medical" in repository.observeFolderNames(isDecoy = false).first())
+
+        // Cross-mode restore/permanent-delete must fail cleanly without touching primary trash.
+        assertTrue(repository.restoreFromTrash(trashedRestoreEntity.id, isDecoy = true).isFailure)
+        assertTrue(repository.permanentlyDeleteFile(trashedRestoreEntity.id, isDecoy = true).isFailure)
+
+        // Orphan recovery must NOT resurrect blobs sitting in the Recycle Bin.
+        assertEquals(0, repository.recoverOrphanedBlobs(isDecoy = false))
+
+        // Backup export excludes trashed entries and only exports Active_Tax.pdf.
+        val backupBytesOut = ByteArrayOutputStream()
+        val exportResult = VaultBackupManager(repository, UnconfinedTestDispatcher()).exportBackup(
+            passphrase = "backup-pass-12".toCharArray(),
+            outputStream = backupBytesOut,
+            isDecoy = false
+        )
+        assertEquals(1, exportResult.exportedCount)
+
+        // Restore from trash recovers row & re-creates its FolderEntity cleanly.
+        val restored = repository.restoreFromTrash(trashedRestoreEntity.id, isDecoy = false).getOrThrow()
+        assertNull(restored.deletedAt)
+        assertEquals("Medical", restored.folderName)
+        assertTrue("Medical" in repository.observeFolderNames(isDecoy = false).first())
+        assertTrue(repository.observeTrashedFiles(isDecoy = false).first().isEmpty())
+
+        // 30-day auto-purge: 29d old item stays, 30d old item is purged cleanly along with .dat blob.
+        val day29Id = activeEntity.id
+        val day30Id = trashedRestoreEntity.id
+        assertTrue(
+            repository.moveToTrash(day29Id, isDecoy = false, deletedAt = now - 29L * VaultRepository.MILLIS_PER_DAY).isSuccess
+        )
+        assertTrue(
+            repository.moveToTrash(day30Id, isDecoy = false, deletedAt = now - VaultRepository.TRASH_RETENTION_MILLIS).isSuccess
+        )
+        assertTrue(repository.moveToTrash(decoyEntity.id, isDecoy = true, deletedAt = now - 5_000L).isSuccess)
+
+        val purged = repository.purgeExpiredTrash(now = now)
+        assertEquals(1, purged)
+        assertNull(vaultDao.getFileById(day30Id))
+        assertFalse(File(vaultBlobsDir, trashedRestoreEntity.encryptedFileName).exists())
+        assertNotNull(vaultDao.getFileById(day29Id))
+        assertTrue(File(vaultBlobsDir, activeEntity.encryptedFileName).exists())
+
+        // emptyTrash is strictly scoped by isDecoy.
+        val emptiedPrimary = repository.emptyTrash(isDecoy = false).getOrThrow()
+        assertEquals(1, emptiedPrimary)
+        assertFalse(File(vaultBlobsDir, activeEntity.encryptedFileName).exists())
+        assertEquals(listOf(decoyEntity.id), repository.observeTrashedFiles(isDecoy = true).first().map { it.id })
+        assertTrue(File(vaultBlobsDir, decoyEntity.encryptedFileName).exists())
     }
 
     class DeletableTestProvider : ContentProvider() {

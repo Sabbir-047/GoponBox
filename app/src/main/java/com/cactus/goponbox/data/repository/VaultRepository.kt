@@ -174,12 +174,13 @@ class VaultRepository internal constructor(
             require(jpegBytes.isNotEmpty()) { "Captured intruder JPEG buffer is empty." }
             val timestamp = System.currentTimeMillis()
             val fileName = "Intruder_Snap_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestamp))}.jpg"
+            createFolder(INTRUDER_SNAPS_FOLDER, isDecoy = false).getOrThrow()
             val saved = importDecryptedBytes(
                 originalName = fileName,
                 mimeType = "image/jpeg",
                 payload = jpegBytes,
                 createdAt = timestamp,
-                folderName = null,
+                folderName = INTRUDER_SNAPS_FOLDER,
                 isNote = false,
                 isDecoy = false
             )
@@ -211,6 +212,12 @@ class VaultRepository internal constructor(
      */
     fun observeVaultFiles(isDecoy: Boolean = false): Flow<List<VaultFileEntity>> =
         vaultDao.observeFilesByMode(isDecoy)
+
+    /**
+     * Observes encrypted Recycle Bin entries ordered newest-deleted first, strictly scoped by [isDecoy].
+     */
+    fun observeTrashedFiles(isDecoy: Boolean = false): Flow<List<VaultFileEntity>> =
+        vaultDao.observeTrashedFiles(isDecoy)
 
     /**
      * Observes folder names strictly scoped to [isDecoy] so real folders never appear in decoy mode.
@@ -443,12 +450,15 @@ class VaultRepository internal constructor(
             }
 
             val trackedFileNames = vaultDao.getAllEncryptedFileNames().toHashSet()
+            val trackedBlobIds = vaultDao.getAllTrackedBlobIds().toHashSet()
             val untrackedBlobs = vaultBlobsDir.listFiles()
                 ?.filter { candidate ->
+                    val stem = candidate.name.removeSuffix(".dat").removeSuffix(".DAT")
                     candidate.isFile &&
                         candidate.name.endsWith(".dat", ignoreCase = true) &&
                         !candidate.name.endsWith(".tmp", ignoreCase = true) &&
-                        candidate.name !in trackedFileNames
+                        candidate.name !in trackedFileNames &&
+                        stem !in trackedBlobIds
                 }
                 ?.sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
                 .orEmpty()
@@ -773,50 +783,133 @@ class VaultRepository internal constructor(
     }
 
     /**
-     * Deletes the encrypted `.dat` blob, any matching decrypted cache preview, and the Room row
-     * for [fileId] when it matches the optional [isDecoy] isolation scope.
+     * Soft-deletes [fileId] into the 30-day encrypted Recycle Bin while keeping its encrypted `.dat`
+     * blob intact in `filesDir/vault_blobs` and removing any plaintext cache preview.
      */
-    suspend fun deleteVaultFile(
+    suspend fun moveToTrash(
         fileId: String,
-        isDecoy: Boolean? = null
+        isDecoy: Boolean? = null,
+        deletedAt: Long = System.currentTimeMillis()
     ): Result<Unit> = withContext(ioDispatcher) {
         try {
             val entity = vaultDao.getFileById(fileId)
-            if (entity != null) {
-                if (isDecoy != null && entity.isDecoy != isDecoy) {
-                    throw NoSuchElementException("Vault entry not found for id: $fileId")
-                }
-                val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
-                if (blobFile.exists()) {
-                    blobFile.delete()
-                }
-                val itemTempDir = File(tempDecryptedDir, entity.id)
-                if (itemTempDir.exists()) {
-                    itemTempDir.deleteRecursively()
-                }
-                deleteViewerEphemeralForDocument(entity.id)
-                vaultDao.deleteFileById(fileId)
-            } else {
-                if (isDecoy != null) {
-                    throw NoSuchElementException("Vault entry not found for id: $fileId")
-                }
-                val fallbackBlob = File(vaultBlobsDir, "$fileId.dat")
-                if (fallbackBlob.exists()) {
-                    fallbackBlob.delete()
-                }
-                val fallbackTempDir = File(tempDecryptedDir, fileId)
-                if (fallbackTempDir.exists()) {
-                    fallbackTempDir.deleteRecursively()
-                }
-                deleteViewerEphemeralForDocument(fileId)
-                vaultDao.deleteFileById(fileId)
+                ?: throw NoSuchElementException("Vault entry not found for id: $fileId")
+            if (isDecoy != null && entity.isDecoy != isDecoy) {
+                throw NoSuchElementException("Vault entry not found for id: $fileId")
             }
 
+            val itemTempDir = File(tempDecryptedDir, entity.id)
+            if (itemTempDir.exists()) {
+                itemTempDir.deleteRecursively()
+            }
+            deleteViewerEphemeralForDocument(entity.id)
+            vaultDao.updateDeletedAt(fileId = entity.id, deletedAt = deletedAt)
             Result.success(Unit)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Result.failure(t)
         }
+    }
+
+    /**
+     * Soft-deletes [fileId] to the 30-day Recycle Bin via [moveToTrash].
+     */
+    suspend fun deleteVaultFile(
+        fileId: String,
+        isDecoy: Boolean? = null
+    ): Result<Unit> = moveToTrash(fileId = fileId, isDecoy = isDecoy)
+
+    /**
+     * Restores a soft-deleted item from the Recycle Bin back into active vault storage, verifying
+     * [isDecoy] ownership and re-creating its [FolderEntity] if needed.
+     */
+    suspend fun restoreFromTrash(
+        fileId: String,
+        isDecoy: Boolean = false
+    ): Result<VaultFileEntity> = withContext(ioDispatcher) {
+        try {
+            val entity = vaultDao.getFileById(fileId)
+                ?: throw NoSuchElementException("Trashed entry not found for id: $fileId")
+            if (entity.isDecoy != isDecoy || entity.deletedAt == null) {
+                throw NoSuchElementException("Trashed entry not found for id: $fileId")
+            }
+
+            vaultDao.updateDeletedAt(fileId = fileId, deletedAt = null)
+            val normalizedFolder = normalizeFolderName(entity.folderName)
+            if (normalizedFolder != null && !isDecoy) {
+                ensureFolderPersisted(normalizedFolder, isDecoy = false)
+            }
+            Result.success(entity.copy(deletedAt = null))
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Permanently deletes the encrypted `.dat` blob, temp preview files, and Room row for [fileId]
+     * strictly within the [isDecoy] scope.
+     */
+    suspend fun permanentlyDeleteFile(
+        fileId: String,
+        isDecoy: Boolean = false
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            val entity = vaultDao.getFileById(fileId)
+                ?: throw NoSuchElementException("Vault entry not found for id: $fileId")
+            if (entity.isDecoy != isDecoy) {
+                throw NoSuchElementException("Vault entry not found for id: $fileId")
+            }
+
+            deletePhysicalArtifacts(entity)
+            vaultDao.deleteFileById(fileId)
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Permanently deletes all trashed entries and their encrypted `.dat` blobs for [isDecoy].
+     */
+    suspend fun emptyTrash(isDecoy: Boolean = false): Result<Int> = withContext(ioDispatcher) {
+        try {
+            val trashed = vaultDao.observeTrashedFiles(isDecoy).first()
+            trashed.forEach { entity ->
+                deletePhysicalArtifacts(entity)
+                vaultDao.deleteFileById(entity.id)
+            }
+            Result.success(trashed.size)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Permanently deletes all trashed entries older than [TRASH_RETENTION_MILLIS] as of [now].
+     */
+    suspend fun purgeExpiredTrash(now: Long = System.currentTimeMillis()): Int = withContext(ioDispatcher) {
+        val cutoff = now - TRASH_RETENTION_MILLIS
+        val expired = vaultDao.getExpiredTrashedFiles(cutoff)
+        expired.forEach { entity ->
+            deletePhysicalArtifacts(entity)
+            vaultDao.deleteFileById(entity.id)
+        }
+        expired.size
+    }
+
+    private fun deletePhysicalArtifacts(entity: VaultFileEntity) {
+        val blobFile = File(vaultBlobsDir, entity.encryptedFileName)
+        if (blobFile.exists()) {
+            blobFile.delete()
+        }
+        val itemTempDir = File(tempDecryptedDir, entity.id)
+        if (itemTempDir.exists()) {
+            itemTempDir.deleteRecursively()
+        }
+        deleteViewerEphemeralForDocument(entity.id)
     }
 
     /**
@@ -1147,6 +1240,21 @@ class VaultRepository internal constructor(
         const val VIEWER_EPHEMERAL_DIR = "viewer_ephemeral"
         const val NOTE_MIME_TYPE = "text/plain"
         const val NOTES_FILTER_TOKEN = "__NOTES__"
+        const val INTRUDER_SNAPS_FOLDER = "Intruder Snaps"
+        const val TRASH_RETENTION_DAYS = 30
+        const val MILLIS_PER_DAY = 24L * 60 * 60 * 1000
+        const val TRASH_RETENTION_MILLIS = 30L * MILLIS_PER_DAY
+
+        /**
+         * Returns the remaining retention days (`0..30`) before a trashed item is auto-purged.
+         */
+        fun remainingTrashDays(deletedAt: Long, now: Long = System.currentTimeMillis()): Int {
+            val remainingMs = (deletedAt + TRASH_RETENTION_MILLIS - now).coerceAtLeast(0L)
+            if (remainingMs == 0L) return 0
+            return ((remainingMs + MILLIS_PER_DAY - 1L) / MILLIS_PER_DAY)
+                .toInt()
+                .coerceIn(0, TRASH_RETENTION_DAYS)
+        }
         private const val SECURITY_PREFS_NAME = "goponbox_security_prefs"
         private const val KEY_PANIC_LOCK_ENABLED = "panic_lock_enabled"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"

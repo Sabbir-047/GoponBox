@@ -113,6 +113,7 @@ class VaultBackupManager(
         require(passphrase.isNotEmpty()) { "Backup passphrase must not be empty." }
 
         val items = repository.getVaultFilesSnapshot(isDecoy = isDecoy)
+            .filter { it.deletedAt == null }
         val zipBuffer = ByteArrayOutputStream()
         val manifestItems = JSONArray()
 

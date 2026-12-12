@@ -13,11 +13,17 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface VaultDao {
 
-    @Query("SELECT * FROM vault_files ORDER BY createdAt DESC")
+    @Query("SELECT * FROM vault_files WHERE deletedAt IS NULL ORDER BY createdAt DESC")
     fun getAllFiles(): Flow<List<VaultFileEntity>>
 
-    @Query("SELECT * FROM vault_files WHERE isDecoy = :isDecoy ORDER BY createdAt DESC")
+    @Query("SELECT * FROM vault_files WHERE isDecoy = :isDecoy AND deletedAt IS NULL ORDER BY createdAt DESC")
     fun observeFilesByMode(isDecoy: Boolean): Flow<List<VaultFileEntity>>
+
+    @Query("SELECT * FROM vault_files WHERE isDecoy = :isDecoy AND deletedAt IS NOT NULL ORDER BY deletedAt DESC")
+    fun observeTrashedFiles(isDecoy: Boolean): Flow<List<VaultFileEntity>>
+
+    @Query("SELECT * FROM vault_files WHERE deletedAt IS NOT NULL AND deletedAt <= :cutoffTimestamp")
+    suspend fun getExpiredTrashedFiles(cutoffTimestamp: Long): List<VaultFileEntity>
 
     @Query("SELECT * FROM vault_files WHERE id = :id LIMIT 1")
     suspend fun getFileById(id: String): VaultFileEntity?
@@ -33,6 +39,12 @@ interface VaultDao {
 
     @Query("SELECT encryptedFileName FROM vault_files")
     suspend fun getAllEncryptedFileNames(): List<String>
+
+    @Query("SELECT id FROM vault_files")
+    suspend fun getAllTrackedBlobIds(): List<String>
+
+    @Query("UPDATE vault_files SET deletedAt = :deletedAt WHERE id = :fileId")
+    suspend fun updateDeletedAt(fileId: String, deletedAt: Long?): Int
 
     @Query("UPDATE vault_files SET folderName = :folderName WHERE id = :id")
     suspend fun updateFolderName(id: String, folderName: String?): Int
@@ -56,7 +68,7 @@ interface VaultDao {
         SELECT name FROM vault_folders WHERE :isDecoy = 0
         UNION
         SELECT DISTINCT folderName AS name FROM vault_files
-        WHERE isDecoy = :isDecoy AND folderName IS NOT NULL AND TRIM(folderName) != ''
+        WHERE isDecoy = :isDecoy AND deletedAt IS NULL AND folderName IS NOT NULL AND TRIM(folderName) != ''
         ORDER BY name COLLATE NOCASE ASC
         """
     )

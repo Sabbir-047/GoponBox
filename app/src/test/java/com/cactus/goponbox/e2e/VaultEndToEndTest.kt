@@ -282,11 +282,19 @@ class VaultEndToEndTest {
         assertArrayEquals(firstContent, firstTemp.readBytes())
         assertArrayEquals(secondContent, secondTemp.readBytes())
 
-        // Delete first copy; second copy's DB row, .dat blob, and temp file remain untouched
+        // Soft-delete first copy -> moves to trashedFiles, wipes firstTemp, keeps .dat blob until permanent delete
         viewModel.deleteDocument(first.id)
         assertEquals(listOf(second.id), viewModel.uiState.value.files.map { it.id })
-        assertFalse(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertEquals(listOf(first.id), viewModel.uiState.value.trashedFiles.map { it.id })
         assertFalse(firstTemp.exists())
+        assertTrue(File(vaultBlobsDir, first.encryptedFileName).exists())
+        assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
+        assertArrayEquals(secondContent, secondTemp.readBytes())
+
+        // Permanently delete trashed first copy -> wipes .dat blob while leaving second untouched
+        viewModel.permanentlyDeleteTrashedFile(first.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, first.encryptedFileName).exists())
         assertTrue(File(vaultBlobsDir, second.encryptedFileName).exists())
         assertArrayEquals(secondContent, secondTemp.readBytes())
     }

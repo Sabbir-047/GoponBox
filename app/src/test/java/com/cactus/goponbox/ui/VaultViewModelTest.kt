@@ -324,7 +324,14 @@ class VaultViewModelTest {
         val stored = viewModel.uiState.value.files.single()
         viewModel.deleteDocument(stored.id)
 
+        // Soft-delete moves item to trashedFiles while keeping the encrypted .dat blob intact.
         assertTrue(viewModel.uiState.value.files.isEmpty())
+        assertEquals(listOf(stored.id), viewModel.uiState.value.trashedFiles.map { it.id })
+        assertTrue(File(vaultBlobsDir, stored.encryptedFileName).exists())
+
+        // Permanent deletion wipes both trashed entry and encrypted .dat blob.
+        viewModel.permanentlyDeleteTrashedFile(stored.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
         assertFalse(File(vaultBlobsDir, stored.encryptedFileName).exists())
     }
 
@@ -909,6 +916,72 @@ class VaultViewModelTest {
         viewModel.clearBreakInLogs()
         assertTrue(viewModel.uiState.value.breakInLogs.isEmpty())
         viewModel.setCalculatorDisguiseEnabled(false)
+    }
+
+    @Test
+    fun recycleBinRestorePermanentDeleteEmptyTrashDecoyIsolationAndUnlockAutoPurge() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.setVaultPin("1234", "1234")
+        viewModel.setDecoyPin("9876", "9876")
+
+        // Create primary items and a decoy item.
+        viewModel.createFolder("Contracts")
+        viewModel.saveNote(title = "PrimaryDoc", content = "Primary Secret", folderName = "Contracts")
+        viewModel.saveNote(title = "SecondDoc", content = "Keep Or Empty", folderName = null)
+        val primaryDoc = viewModel.uiState.value.files.first { it.originalName == "PrimaryDoc" }
+        val secondDoc = viewModel.uiState.value.files.first { it.originalName == "SecondDoc" }
+
+        // Soft-delete PrimaryDoc -> moves to trashedFiles, then restore back cleanly.
+        viewModel.deleteDocument(primaryDoc.id)
+        assertEquals(listOf(secondDoc.id), viewModel.uiState.value.files.map { it.id })
+        assertEquals(listOf(primaryDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        viewModel.restoreTrashedFile(primaryDoc.id)
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertEquals(setOf(primaryDoc.id, secondDoc.id), viewModel.uiState.value.files.map { it.id }.toSet())
+
+        // Re-trash both primary items, then switch to Decoy session -> primary trashedFiles must stay isolated.
+        viewModel.deleteDocument(primaryDoc.id)
+        viewModel.deleteDocument(secondDoc.id)
+        assertEquals(2, viewModel.uiState.value.trashedFiles.size)
+
+        viewModel.lockVault()
+        assertTrue("lockVault() must clear trashedFiles from UI state", viewModel.uiState.value.trashedFiles.isEmpty())
+
+        viewModel.unlockWithPin("9876")
+        assertTrue(viewModel.uiState.value.isDecoySession)
+        assertTrue("Decoy session must not see primary trashedFiles", viewModel.uiState.value.trashedFiles.isEmpty())
+
+        viewModel.saveNote(title = "DecoyTrashItem", content = "Decoy", folderName = null)
+        val decoyDoc = viewModel.uiState.value.files.single()
+        viewModel.deleteDocument(decoyDoc.id)
+        assertEquals(listOf(decoyDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+
+        // Cross-mode permanent delete must fail silently / keep primary trash untouched.
+        viewModel.permanentlyDeleteTrashedFile(primaryDoc.id)
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        // Empty decoy trash leaves primary trashed items intact.
+        viewModel.emptyTrash()
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, decoyDoc.encryptedFileName).exists())
+        assertTrue(File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+
+        // Mark PrimaryDoc as expired (>30 days old) and unlock primary -> auto-purged automatically on unlock.
+        val expiredDeletedAt = System.currentTimeMillis() - (VaultRepository.TRASH_RETENTION_MILLIS + 10_000L)
+        database.vaultDao().updateDeletedAt(primaryDoc.id, expiredDeletedAt)
+
+        viewModel.lockVault()
+        viewModel.unlockWithPin("1234")
+        assertFalse(viewModel.uiState.value.isDecoySession)
+        assertFalse("Expired trashed blob must be auto-purged on unlock", File(vaultBlobsDir, primaryDoc.encryptedFileName).exists())
+        assertEquals(listOf(secondDoc.id), viewModel.uiState.value.trashedFiles.map { it.id })
+
+        // Empty remaining primary trash.
+        viewModel.emptyTrash()
+        assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
+        assertFalse(File(vaultBlobsDir, secondDoc.encryptedFileName).exists())
     }
 
     class TestDocumentProvider : ContentProvider() {

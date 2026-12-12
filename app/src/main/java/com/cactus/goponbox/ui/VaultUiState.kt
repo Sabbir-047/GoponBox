@@ -31,6 +31,7 @@ data class VaultUiState(
     val isIntruderSnapEnabled: Boolean = false,
     val breakInLogs: List<BreakInLogEntity> = emptyList(),
     val pendingIntruderCaptureLogId: Long? = null,
+    val trashedFiles: List<VaultFileEntity> = emptyList(),
     val isPinEntryMode: Boolean = false,
     val enteredPin: String = "",
     val pinFailedAttempts: Int = 0,
