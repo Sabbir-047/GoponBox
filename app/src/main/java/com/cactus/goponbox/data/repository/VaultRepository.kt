@@ -521,7 +521,8 @@ class VaultRepository internal constructor(
     suspend fun importDocument(
         uri: Uri,
         displayNameOverride: String? = null,
-        isDecoy: Boolean = false
+        isDecoy: Boolean = false,
+        folderName: String? = null
     ): Result<ImportOutcome> = withContext(ioDispatcher) {
         var blobFile: File? = null
         try {
@@ -557,16 +558,20 @@ class VaultRepository internal constructor(
                 throw IllegalStateException("Encrypted vault blob verification failed.")
             }
 
+            val createdAt = System.currentTimeMillis()
+            val normalizedFolder = normalizeFolderName(folderName)
             val entity = VaultFileEntity(
                 id = id,
                 originalName = resolvedName,
                 mimeType = mimeType,
                 encryptedFileName = encryptedFileName,
                 fileSizeBytes = countingInput.bytesRead,
-                createdAt = System.currentTimeMillis(),
+                createdAt = createdAt,
                 sourceUri = uri.toString(),
+                folderName = normalizedFolder,
                 isDecoy = isDecoy
             )
+            ensureFolderPersisted(normalizedFolder, createdAt, isDecoy)
             vaultDao.insertFile(entity)
 
             val sourceDeleted = tryDeleteSourceDocument(contentResolver, uri)
@@ -591,8 +596,9 @@ class VaultRepository internal constructor(
     suspend fun importFromUri(
         uri: Uri,
         displayNameOverride: String? = null,
-        isDecoy: Boolean = false
-    ): Result<VaultFileEntity> = importDocument(uri, displayNameOverride, isDecoy).map { it.document }
+        isDecoy: Boolean = false,
+        folderName: String? = null
+    ): Result<VaultFileEntity> = importDocument(uri, displayNameOverride, isDecoy, folderName).map { it.document }
 
     /**
      * Decrypts [documentId] directly into [destinationUri] via `ContentResolver` without leaving
@@ -1202,8 +1208,8 @@ class VaultRepository internal constructor(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: return null
-        require(cleaned != NOTES_FILTER_TOKEN) {
-            "Folder name '$NOTES_FILTER_TOKEN' is reserved."
+        require(!isVirtualFilterToken(cleaned)) {
+            "Folder name '$cleaned' is reserved."
         }
         return cleaned.take(MAX_FOLDER_NAME_LENGTH)
     }
@@ -1240,6 +1246,21 @@ class VaultRepository internal constructor(
         const val VIEWER_EPHEMERAL_DIR = "viewer_ephemeral"
         const val NOTE_MIME_TYPE = "text/plain"
         const val NOTES_FILTER_TOKEN = "__NOTES__"
+        const val IMAGES_FILTER_TOKEN = "__IMAGES__"
+        const val VIDEOS_FILTER_TOKEN = "__VIDEOS__"
+        const val AUDIO_FILTER_TOKEN = "__AUDIO__"
+        const val DOCUMENTS_FILTER_TOKEN = "__DOCUMENTS__"
+        val RESERVED_FILTER_TOKENS = setOf(
+            NOTES_FILTER_TOKEN,
+            IMAGES_FILTER_TOKEN,
+            VIDEOS_FILTER_TOKEN,
+            AUDIO_FILTER_TOKEN,
+            DOCUMENTS_FILTER_TOKEN
+        )
+
+        fun isVirtualFilterToken(token: String?): Boolean =
+            token != null && token in RESERVED_FILTER_TOKENS
+
         const val INTRUDER_SNAPS_FOLDER = "Intruder Snaps"
         const val TRASH_RETENTION_DAYS = 30
         const val MILLIS_PER_DAY = 24L * 60 * 60 * 1000

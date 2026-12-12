@@ -1566,10 +1566,40 @@ class VaultEndToEndTest {
             assertTrue(activityViewModel.uiState.value.files.isEmpty())
             activityViewModel.lockVault()
 
-            // Primary unlock filters "Intruder Snaps" folder cleanly and views snap without leaving loading flag stuck.
+            // Primary unlock filters media chips & "Intruder Snaps" folder cleanly without leaking virtual tokens.
             activityViewModel.unlockWithPin("2468")
             assertFalse(activityViewModel.uiState.value.isDecoySession)
             assertTrue(VaultRepository.INTRUDER_SNAPS_FOLDER in activityViewModel.uiState.value.availableFolders)
+
+            val videoUri = registerSafDocument("profile-vid", "Brief.mp4", "video/mp4", byteArrayOf(1, 2, 3))
+            val audioUri = registerSafDocument("profile-aud", "Memo.mp3", "audio/mpeg", byteArrayOf(4, 5, 6))
+            val pdfUri = registerSafDocument("profile-pdf", "Deed.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            activityViewModel.importDocument(videoUri)
+            activityViewModel.importDocument(audioUri)
+            activityViewModel.importDocument(pdfUri)
+            activityViewModel.saveNote("Profile Note", "Secret body")
+
+            activityViewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+            assertEquals(1, activityViewModel.uiState.value.filteredFiles.size)
+            assertEquals(VaultRepository.INTRUDER_SNAPS_FOLDER, activityViewModel.uiState.value.filteredFiles.single().folderName)
+
+            val extraDocUri = registerSafDocument("profile-extra", "Receipt.pdf", "application/pdf", "%PDF-rcpt".toByteArray())
+            activityViewModel.importDocument(extraDocUri)
+            val importedExtra = activityViewModel.uiState.value.files.first { it.originalName == "Receipt.pdf" }
+            assertNull("Virtual filter token must not be written into Room", importedExtra.folderName)
+
+            activityViewModel.selectFolderFilter(VaultUiState.VIDEOS_FILTER_TOKEN)
+            assertEquals(listOf("Brief.mp4"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.selectFolderFilter(VaultUiState.AUDIO_FILTER_TOKEN)
+            assertEquals(listOf("Memo.mp3"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+            assertEquals(
+                setOf("Deed.pdf", "Receipt.pdf"),
+                activityViewModel.uiState.value.filteredFiles.map { it.originalName }.toSet()
+            )
+            activityViewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+            assertEquals(listOf("Profile Note"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+
             activityViewModel.selectFolderFilter(VaultRepository.INTRUDER_SNAPS_FOLDER)
             val snapEntity = activityViewModel.uiState.value.filteredFiles.single()
             assertEquals(VaultRepository.INTRUDER_SNAPS_FOLDER, snapEntity.folderName)

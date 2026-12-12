@@ -135,7 +135,7 @@ class VaultViewModel(
         files: List<VaultFileEntity>,
         isDecoy: Boolean
     ): String? {
-        if (selectedFolder == null || selectedFolder == VaultUiState.NOTES_FILTER_TOKEN) {
+        if (selectedFolder == null || VaultUiState.isVirtualFilterToken(selectedFolder)) {
             return selectedFolder
         }
         val existsInVault = selectedFolder in persistedFolders ||
@@ -1028,7 +1028,7 @@ class VaultViewModel(
         }
         val initialFolder = defaultFolder
             ?.trim()
-            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         _uiState.update {
             it.copy(
                 noteEditorState = NoteEditorState(folderName = initialFolder),
@@ -1125,6 +1125,9 @@ class VaultViewModel(
         }
 
         val isDecoySession = _uiState.value.isDecoySession
+        val safeFolderName = folderName
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         viewModelScope.launch {
             _uiState.update { state ->
                 state.copy(
@@ -1134,9 +1137,9 @@ class VaultViewModel(
                 )
             }
             val result = if (documentId != null) {
-                repository.updateEncryptedNote(documentId, title, content, folderName, isDecoy = isDecoySession)
+                repository.updateEncryptedNote(documentId, title, content, safeFolderName, isDecoy = isDecoySession)
             } else {
-                repository.createEncryptedNote(title, content, folderName, isDecoy = isDecoySession)
+                repository.createEncryptedNote(title, content, safeFolderName, isDecoy = isDecoySession)
             }
             result.fold(
                 onSuccess = { savedEntity ->
@@ -1197,13 +1200,17 @@ class VaultViewModel(
             return
         }
 
-        val isDecoySession = _uiState.value.isDecoySession
+        val currentState = _uiState.value
+        val isDecoySession = currentState.isDecoySession
+        val inheritedFolder = currentState.selectedFolder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isImporting = true, errorMessage = null, statusMessage = null)
             }
             try {
-                val result = repository.importDocument(uri, isDecoy = isDecoySession)
+                val result = repository.importDocument(uri, isDecoy = isDecoySession, folderName = inheritedFolder)
                 result.fold(
                     onSuccess = { outcome ->
                         val name = outcome.document.originalName
@@ -2004,7 +2011,7 @@ class VaultViewModel(
 
         val inheritedFolder = state.selectedFolder
             ?.trim()
-            ?.takeIf { it.isNotEmpty() && it != VaultUiState.NOTES_FILTER_TOKEN }
+            ?.takeIf { it.isNotEmpty() && !VaultUiState.isVirtualFilterToken(it) }
         val isDecoySession = state.isDecoySession
         val fileName = PrivateCameraCapture.createTimestampedFileName()
 

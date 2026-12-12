@@ -78,7 +78,7 @@ data class VaultUiState(
             .sortedBy { it.lowercase(Locale.US) }
 
     /**
-     * Returns [files] filtered by [selectedFolder] (`null` = All, [NOTES_FILTER_TOKEN] = Notes,
+     * Returns [files] filtered by [selectedFolder] (`null` = All, virtual media/notes tokens,
      * or folder name) and case-insensitively by [searchQuery] across name, MIME type, and folder.
      */
     val filteredFiles: List<VaultFileEntity>
@@ -86,6 +86,10 @@ data class VaultUiState(
             val folderFiltered = when (val folder = selectedFolder) {
                 null -> files
                 NOTES_FILTER_TOKEN -> files.filter { it.isNote }
+                IMAGES_FILTER_TOKEN -> files.filter(::matchesImagesFilter)
+                VIDEOS_FILTER_TOKEN -> files.filter(::matchesVideosFilter)
+                AUDIO_FILTER_TOKEN -> files.filter(::matchesAudioFilter)
+                DOCUMENTS_FILTER_TOKEN -> files.filter(::matchesDocumentsFilter)
                 else -> files.filter { it.folderName == folder }
             }
             val trimmed = searchQuery.trim()
@@ -99,5 +103,26 @@ data class VaultUiState(
 
     companion object {
         const val NOTES_FILTER_TOKEN = VaultRepository.NOTES_FILTER_TOKEN
+        const val IMAGES_FILTER_TOKEN = VaultRepository.IMAGES_FILTER_TOKEN
+        const val VIDEOS_FILTER_TOKEN = VaultRepository.VIDEOS_FILTER_TOKEN
+        const val AUDIO_FILTER_TOKEN = VaultRepository.AUDIO_FILTER_TOKEN
+        const val DOCUMENTS_FILTER_TOKEN = VaultRepository.DOCUMENTS_FILTER_TOKEN
+
+        fun isVirtualFilterToken(token: String?): Boolean = VaultRepository.isVirtualFilterToken(token)
+
+        fun matchesImagesFilter(file: VaultFileEntity): Boolean =
+            !file.isNote && file.mimeType.startsWith("image/", ignoreCase = true)
+
+        fun matchesVideosFilter(file: VaultFileEntity): Boolean =
+            !file.isNote && file.mimeType.startsWith("video/", ignoreCase = true)
+
+        fun matchesAudioFilter(file: VaultFileEntity): Boolean =
+            !file.isNote && file.mimeType.startsWith("audio/", ignoreCase = true)
+
+        fun matchesDocumentsFilter(file: VaultFileEntity): Boolean =
+            !file.isNote &&
+                !file.mimeType.startsWith("image/", ignoreCase = true) &&
+                !file.mimeType.startsWith("video/", ignoreCase = true) &&
+                !file.mimeType.startsWith("audio/", ignoreCase = true)
     }
 }

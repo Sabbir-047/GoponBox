@@ -1053,6 +1053,75 @@ class VaultViewModelTest {
         }
     }
 
+    @Test
+    fun mediaFilterChipsFilterByMimeTypeAndNeverWriteVirtualTokensToRoom() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.NOTES_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.IMAGES_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.VIDEOS_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.AUDIO_FILTER_TOKEN))
+        assertTrue(VaultUiState.isVirtualFilterToken(VaultUiState.DOCUMENTS_FILTER_TOKEN))
+        assertFalse(VaultUiState.isVirtualFilterToken(null))
+        assertFalse(VaultUiState.isVirtualFilterToken("Trips"))
+
+        val imageUri = registerSafDocument("Photo.jpg", "image/jpeg", byteArrayOf(1, 2, 3))
+        val videoUri = registerSafDocument("Clip.mp4", "video/mp4", byteArrayOf(4, 5, 6))
+        val audioUri = registerSafDocument("VoiceMemo.mp3", "audio/mpeg", byteArrayOf(7, 8, 9))
+        val pdfUri = registerSafDocument("Tax2026.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+
+        viewModel.importDocument(imageUri)
+        viewModel.importDocument(videoUri)
+        viewModel.importDocument(audioUri)
+        viewModel.importDocument(pdfUri)
+        viewModel.saveNote("Wallet Seed", "word1 word2")
+
+        viewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+        assertEquals(VaultUiState.IMAGES_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Photo.jpg"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.VIDEOS_FILTER_TOKEN)
+        assertEquals(VaultUiState.VIDEOS_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Clip.mp4"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.AUDIO_FILTER_TOKEN)
+        assertEquals(VaultUiState.AUDIO_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("VoiceMemo.mp3"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+        assertEquals(VaultUiState.DOCUMENTS_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Tax2026.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+        assertEquals(VaultUiState.NOTES_FILTER_TOKEN, viewModel.uiState.value.selectedFolder)
+        assertEquals(listOf("Wallet Seed"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        // Selecting a virtual media chip must NEVER write virtual tokens into Room.
+        viewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+        viewModel.openNewNoteEditor()
+        assertNull(viewModel.uiState.value.noteEditorState?.folderName)
+        viewModel.saveNote("Virtual Filter Note", "Safe content", folderName = VaultUiState.IMAGES_FILTER_TOKEN)
+        viewModel.saveCapturedPrivatePhoto(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 5, 6, 0xFF.toByte(), 0xD9.toByte()))
+        val extraImageUri = registerSafDocument("Scan.png", "image/png", byteArrayOf(9, 10, 11))
+        viewModel.importDocument(extraImageUri)
+
+        val storedNote = viewModel.uiState.value.files.first { it.originalName == "Virtual Filter Note" }
+        val storedScan = viewModel.uiState.value.files.first { it.originalName == "Scan.png" }
+        val storedCapture = viewModel.uiState.value.files.first { it.originalName.startsWith("Private_Photo_") }
+        assertNull(storedNote.folderName)
+        assertNull(storedScan.folderName)
+        assertNull(storedCapture.folderName)
+        assertFalse(VaultUiState.IMAGES_FILTER_TOKEN in viewModel.uiState.value.availableFolders)
+
+        // Selecting a real folder is still inherited cleanly on import.
+        viewModel.createFolder("Trips")
+        viewModel.selectFolderFilter("Trips")
+        val ticketUri = registerSafDocument("Ticket.pdf", "application/pdf", "%PDF-ticket".toByteArray())
+        viewModel.importDocument(ticketUri)
+        val storedTicket = viewModel.uiState.value.files.first { it.originalName == "Ticket.pdf" }
+        assertEquals("Trips", storedTicket.folderName)
+    }
+
     class TestDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 
