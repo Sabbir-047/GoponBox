@@ -25,22 +25,32 @@
 
 | 🔐 Secure Lock & Bio-Key | 🗂️ Encrypted Vault Dashboard | 👁️ Zero-Leak In-App Viewer |
 | :--- | :--- | :--- |
-| Native `BiometricPrompt` sheet paired with a custom 4–6 digit `PBKDF2` Vault PIN keypad and brute-force cooldown. | Encrypted document cards (`PDF`, `IMAGE`, `TEXT`) with `AES-256-GCM` lock status, **View**, **Restore**, **Delete**, and **Import** actions. | Self-contained dark viewer for PDFs, zoomable images, UTF-8 text, and audio/video with `FLAG_SECURE` screen protection. |
+| Native `BiometricPrompt` sheet, 4–6 digit `PBKDF2` Vault PIN / Decoy PIN keypad, or camouflaged Calculator lock screen (`<PIN>=`). | Encrypted cards with folders (`vault_folders`), live search, private notes, zero-gallery camera capture, `.gbox` backups, **Restore**, and **Delete**. | Self-contained dark viewer for PDFs, zoomable images, UTF-8 text, notes, and audio/video with live `FLAG_SECURE` screen protection. |
 
 </div>
 
 ---
 
-## 🛡️ Security Features
+## 🛡️ Security Architecture & Capabilities
 
-Most consumer "file locker" apps merely hide files inside shared folders or rename extensions on `/sdcard/`, leaving plaintext data exposed over USB, ADB, or broad storage queries. **গোপনবক্স (GoponBox)** enforces **defense-in-depth at the Android OS layer**:
+**গোপনবক্স (GoponBox)** enforces **defense-in-depth at the Android OS layer** with zero network permissions, zero storage permissions (`READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` / `MANAGE_EXTERNAL_STORAGE` are never declared), and hardware-isolated cryptography:
 
-- 🔐 **Hardware-Backed `AndroidKeyStore` (`AES-256-GCM`)**: Generates and isolates the master symmetric key (`goponbox_master_aes_key`) inside the device **Trusted Execution Environment (TEE)**. `CryptoEngine` streams files chunk-by-chunk with a fresh random `12-byte` IV per blob and `128-bit` GCM authentication tags—zero plaintext touches disk at rest.
-- 🔑 **`PBKDF2` Custom Vault PIN & Biometrics**: Combines `androidx.biometric.BiometricPrompt` (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL` on API 30+) with an optional 4–6 digit numeric Vault PIN derived via `PBKDF2WithHmacSHA256` (`120,000` iterations, unique `16-byte` `SecureRandom` salt, constant-time `MessageDigest.isEqual`). PIN state and attempt counters live inside `filesDir/vault_pin.dat` encrypted by Keystore AES-256-GCM (avoiding deprecated `EncryptedSharedPreferences`), enforcing a `30s` cooldown after `5` consecutive wrong PIN attempts.
-- 🗂️ **Zero-Permission SAF Import, Source Removal & Safe Restore**: Ingests files via Storage Access Framework (`OpenDocument`) with **zero storage permissions** (`READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` / `MANAGE_EXTERNAL_STORAGE` are never declared). After verifying the `.dat` blob and Room metadata commit, the original source is removed via `DocumentsContract.deleteDocument` or Android 11+ `MediaStore.createDeleteRequest` confirmation. Restoring streams decrypted bytes straight to `ACTION_CREATE_DOCUMENT` without staging plaintext on external storage.
-- 🙈 **Screen Capture & Recents Shield (`FLAG_SECURE`)**: Applies `WindowManager.LayoutParams.FLAG_SECURE` in `MainActivity.onCreate()`, preventing screenshots, screen recording, and system Recents preview snapshots across locked, dashboard, and viewer screens.
-- 🧹 **Zero-Leak Auto-Lock & Buffer Zeroing**: Backgrounding the app (`onStop()`, except active SAF picker, MediaStore delete prompt, or explicit external-viewer handoffs) immediately locks the vault, clears entered PIN buffers, closes `EphemeralPdfSession` descriptors, zeroes decrypted in-memory `ByteArray` buffers (`bytes.fill(0)`), and purges `cacheDir/viewer_ephemeral` and `cacheDir/decrypted_temp`.
-- 📦 **Private UID Sandbox & Backup Opt-Out**: Encrypted `.dat` payloads remain isolated inside `Context.getFilesDir()` (`vault_blobs/`), Room SQLite stores metadata only, and `android:allowBackup="false"` / `android:fullBackupContent="false"` block cloud or ADB extraction.
+### 1. Core Security & Cryptography
+- 🔐 **Hardware-Backed `AndroidKeyStore` (`AES-256-GCM`)**: Generates and isolates the master symmetric key (`goponbox_master_aes_key`) inside the device Trusted Execution Environment (TEE). `CryptoEngine` streams files chunk-by-chunk with a fresh random `12-byte` IV per blob and `128-bit` GCM authentication tags into app-private storage (`filesDir/vault_blobs/<uuid>.dat`). After import completes, source cleanup attempts `DocumentsContract.deleteDocument()` or an Android 11+ `MediaStore.createDeleteRequest` prompt; restoring streams decrypted bytes directly to `ACTION_CREATE_DOCUMENT`.
+- 🔑 **`PBKDF2` Vault PIN, Brute-Force Lockout & Decoy Vault PIN**: Combines `BiometricPrompt` (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL` on API 30+) with an optional 4–6 digit Primary Vault PIN and distinct **Decoy Vault PIN** stored in `filesDir/vault_pin.dat` sealed by Keystore `AES-256-GCM` (avoiding deprecated `EncryptedSharedPreferences`). Digests use `PBKDF2WithHmacSHA256` (`120,000` default / `100,000` minimum iterations, independent `16-byte` random salts, constant-time `MessageDigest.isEqual`) and enforce a `30s` cooldown after `5` consecutive failures. Unlocking with the Decoy PIN isolates Room queries, folders, captures, break-in logs, and `.gbox` exports via `isDecoy` scoping so primary data remains hidden and primary security settings stay inaccessible.
+- 🧳 **Offline Encrypted `.gbox` Backup & Restore (`VaultBackupManager`)**: Exports the active vault mode (`isDecoy`) as a portable binary `.gbox` archive (`"GBOX"` magic header + `0x01` version + `16-byte` salt + `12-byte` IV + `AES-256-GCM` 128-bit authenticated payload over an in-memory ZIP containing `manifest.json` and document bytes) using a key derived via `PBKDF2WithHmacSHA256` (`100,000` iterations) without writing plaintext to `cacheDir` or using cloud services.
+- 📦 **Sandbox Isolation & Backup Opt-Out**: `vault.db` stores metadata only inside the app UID sandbox, while `android:allowBackup="false"` and `android:fullBackupContent="false"` disable cloud and ADB app backups.
+
+### 2. Anti-Snooping, Camouflage & Break-In Detection
+- 🙈 **Live Screen Protection (`FLAG_SECURE`) Toggle**: Protects `MainActivity` and secure full-screen overlays (`PrivateCameraDialog`) against screenshots, screen recording, and Recent Apps thumbnails by default. In primary unlocked mode, users can toggle screen protection live for presentations/screen-mirroring while surfacing a `"Screen Protection Off"` status pill in the top bar.
+- 🧮 **Calculator Disguise (`<activity-alias>` + `CalculatorEngine`)**: Switches launcher branding between `.VaultLauncherAlias` (default `গোপনবক্স`) and `.CalculatorLauncherAlias` (`"Calculator"`) via `PackageManager.setComponentEnabledSetting(..., PackageManager.DONT_KILL_APP)` while keeping `.MainActivity` continuously enabled. Locking displays a functional `BigDecimal` calculator (`+`, `-`, `×`, `÷`, decimals, `C`, `⌫`, `=`) that attempts Primary/Decoy unlock via `submitPin` when pure 4–6 digits are entered before `=`, suppresses vault error banners during normal calculations, and still enforces cooldown lockouts.
+- 📵 **Face-Down Panic Lock (`FaceDownPanicEvaluator`)**: Monitors `Sensor.TYPE_ACCELEROMETER` while unlocked (except during system file/permission dialogs) and requires a non-face-down orientation prior to triggering on face-down orientation (`z < -8.5f && abs(x) < 4.5f && abs(y) < 4.5f`), immediately locking the vault and clearing active viewers and ephemeral caches.
+- 🕵️ **Break-In Audit Log & Optional Intruder Snap**: Records every failed PIN attempt (keypad and calculator modes alike) into Room table `break_in_logs` (`BreakInLogEntity` with `timestamp`, `consecutiveFailures`, `triggeredLockout`, `vaultFileId`). When opt-in **Intruder Selfie (3 Failed PINs)** is enabled (`CAMERA` runtime permission granted), `IntruderSnapCapturer` silently triggers every `3` consecutive wrong PINs via `CameraSelector.DEFAULT_FRONT_CAMERA` + `ImageCapture`, extracts JPEG bytes in memory, encrypts `Intruder_Snap_YYYYMMDD_HHmmss.jpg` strictly into the primary vault (`isDecoy = false`), and links it to the audit log for viewing inside Security Settings.
+
+### 3. Zero-Leak Viewer, Notes, Folders & No-Trace Camera
+- 📸 **Zero-Gallery Private Camera (`PrivateCameraCapture`)**: Declares optional hardware camera support (`android.hardware.camera`, `android:required="false"`) and `CAMERA` runtime permission only. `PrivateCameraDialog` (`PreviewView` + `ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY`, lens switch, flash toggle) extracts JPEG bytes from `ImageProxy` plane 0 via `ImageProxyByteExtractor`, unconditionally closes `ImageProxy` in `finally`, encrypts `Private_Photo_YYYYMMDD_HHmmss.jpg` directly via `VaultRepository.importDecryptedBytes()` (inheriting non-special active folders and respecting primary/decoy isolation), zeroes transient plaintext arrays, and never invokes `OutputFileOptions`, `MediaStore`, `DCIM/`, or `cacheDir`.
+- 👁️ **Zero-Leak In-App Viewer (`InAppDocumentViewer`)**: Renders images, multi-page PDFs (`PdfRenderer`), UTF-8 text/code, notes, audio, and video inside the app while clearing memory buffers and `cacheDir/viewer_ephemeral/` on viewer close or `lockVault()`.
+- 📝 **Encrypted Private Notes, Standalone Folders, Search & Orphan Recovery**: Supports empty persistent folders (`FolderEntity` in `vault_folders`), AES-256-GCM encrypted in-app notes (`isNote = true`) editable from the viewer, live filtering by search query and folder (`All`, `Notes`, custom folders), explicit non-destructive Room migrations (`MIGRATION_1_2` through `MIGRATION_5_6`, `version = 6`), and automatic recovery (`recoverOrphanedBlobs()`) of untracked valid `.dat` ciphertext blobs in `filesDir/vault_blobs` upon primary unlock.
 
 ---
 
@@ -48,9 +58,9 @@ Most consumer "file locker" apps merely hide files inside shared folders or rena
 
 | Category | Formats / MIME Types | Rendering Strategy | Leak-Prevention Guarantee |
 | :--- | :--- | :--- | :--- |
-| 🖼️ **Images** | `image/*` (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) | **Native In-App** (`BitmapFactory` → `ImageBitmap`, pinch-to-zoom & double-tap reset) | Decrypted strictly in RAM via `decryptDocumentBytes()`; byte arrays zeroed on close or lock. |
+| 🖼️ **Images & Intruder/Camera Snaps** | `image/*` (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.bmp`, `.heic`) | **Native In-App** (`BitmapFactory` → `ImageBitmap`, pinch-to-zoom & double-tap reset) | Decrypted strictly in RAM via `decryptDocumentBytes()`; captured/decrypted byte arrays zeroed in `finally` and on lock. |
 | 📄 **PDF Documents** | `application/pdf` (`.pdf`) | **Native In-App** (`PdfRenderer`, Page `X` of `Y` controls & pinch zoom) | Backed by private `cacheDir/viewer_ephemeral/` (`ParcelFileDescriptor`); excluded from `FileProvider` and wiped immediately on dispose or `onStop()`. |
-| 📝 **Text & Code** | `text/*`, `application/json`, `application/xml`, `.txt`, `.md`, `.csv`, `.log` | **Native In-App** (Scrollable monospace `SelectionContainer`, line & size info) | Decoded in RAM (capped at `512 KB` / `200K` chars for large logs); transient bytes zeroed immediately after UTF-8 decode. |
+| 📝 **Text, Code & Notes** | `text/*`, `application/json`, `application/xml`, `.txt`, `.md`, `.csv`, `.log` | **Native In-App** (`SelectionContainer`, line/size info, in-viewer **Edit** for notes) | Decoded in RAM (capped at `512 KB` / `200K` chars); transient UTF-8 byte arrays zeroed after encryption/decode. |
 | 🎵 **Audio & Video** | `audio/*`, `video/*` (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.mp4`, `.mkv`, `.webm`) | **Native In-App** (`ByteArrayMediaDataSource` → `MediaPlayer` + `SurfaceView`, Play/Pause & seek) | Streamed directly from memory without writing media files to disk; player released and byte buffer zeroed on dispose. |
 | 📦 **Archives, Office & Apps** | `.zip`, `.rar`, `.docx`, `.xlsx`, `.pptx`, `.apk`, unknown binaries | **External-Sandbox Fallback** (Encrypted metadata card + opt-in **Open with External App**) | Zero decryption on tap; decrypts only if explicitly exported to scoped `cacheDir/decrypted_temp/` (`FileProvider`), automatically purged on lock. |
 
@@ -64,14 +74,14 @@ Most consumer "file locker" apps merely hide files inside shared folders or rena
 
 </div>
 
-### How Scoped Storage & Memory-Only Playback Work Together
+### How Scoped Storage & Memory-Only Flows Work Together
 
-1. **Zero-Permission SAF Ingestion (`OpenDocument`)**: `VaultRepository.importDocument()` streams selected `content://` URIs off the main thread (`Dispatchers.IO`) into `CryptoEngine.encryptStream()`, writing `[IV || AES-256-GCM Ciphertext + Tag]` into `filesDir/vault_blobs/<uuid>.dat` and inserting metadata into Room (`VaultDatabase`).
-2. **Verified Source Cleanup**: Only after confirming `.dat` size/integrity and Room insertion does GoponBox attempt removal via `DocumentsContract.deleteDocument()` or hand back an Android 11+ `MediaStore.createDeleteRequest` `IntentSender` prompt.
+1. **Zero-Storage-Permission Ingestion & No-Trace Capture**: `VaultRepository.importDocument()` streams SAF `content://` URIs (`Dispatchers.IO`) and `PrivateCameraCapture` / `VaultRepository.createEncryptedNote()` pass in-memory bytes into `CryptoEngine`, writing `[Version + 12-byte IV || AES-256-GCM Ciphertext + Tag]` into `filesDir/vault_blobs/<uuid>.dat` and committing Room `version = 6` metadata (`vault_files`, `vault_folders`, `break_in_logs`).
+2. **Verified Source Cleanup & Auto-Lock Guards**: SAF source removal runs only after `.dat` integrity and Room persistence succeed; `MainActivity` guards SAF pickers, restore pickers, MediaStore delete requests, and runtime `CAMERA` permission prompts via `isLaunchingDocumentPicker` / `isLaunchingSystemDialog` so `onStop()` does not lock the vault during OS dialogs, while locking immediately on backgrounding or face-down trigger.
 3. **Volatile RAM & Isolated Ephemeral Sandbox**:
-   - **Images, Text & Audio/Video** call `VaultRepository.decryptDocumentBytes(documentId)` in RAM; `ByteArrayMediaDataSource` feeds `MediaPlayer` straight from memory without touching storage.
-   - **PDFs** use `VaultRepository.openEphemeralPdf(documentId)` inside `cacheDir/viewer_ephemeral/`, which `res/xml/file_paths.xml` explicitly omits so external apps can never request or read PDF URIs.
-   - **External-App Fallback & Restore Export**: `file_paths.xml` exposes **only** `cacheDir/decrypted_temp/` for opt-in unsupported-format handoffs; **Restore** calls `exportDecryptedToUri()` to stream straight into `ACTION_CREATE_DOCUMENT` and deletes the vault copy afterward.
+   - **Images, Text, Notes & Audio/Video** use RAM-only `decryptDocumentBytes()`; `ByteArrayMediaDataSource` streams media directly from memory.
+   - **PDFs** open inside `cacheDir/viewer_ephemeral/`, omitted from `res/xml/file_paths.xml` so no `FileProvider` URI can ever be shared.
+   - **External Fallback & Restore / `.gbox` Export**: `file_paths.xml` exposes **only** `cacheDir/decrypted_temp/` for opt-in external opening; restores and `.gbox` archives stream directly to `ACTION_CREATE_DOCUMENT`.
 
 ---
 
@@ -82,9 +92,10 @@ Most consumer "file locker" apps merely hide files inside shared folders or rena
 | **Language** | Kotlin `2.0.21` (JVM 17) |
 | **UI Framework** | Jetpack Compose (`androidx.compose:compose-bom:2024.10.01`, Material 3, Material Icons Extended) |
 | **Architecture** | MVVM (`lifecycle-viewmodel-compose:2.8.7`, `StateFlow`) |
-| **Cryptography** | Android Keystore (`AES/GCM/NoPadding`, 256-bit) + `PBKDF2WithHmacSHA256` (`120,000` iter) |
-| **Authentication** | `androidx.biometric:biometric:1.1.0` + `PinSecurityManager` |
-| **Database** | Room `2.8.0` via KSP `2.0.21-1.0.27` |
+| **Cryptography** | Android Keystore (`AES/GCM/NoPadding`, 256-bit) + `PBKDF2WithHmacSHA256` (`120,000` iter PIN / `100,000` iter `.gbox`) |
+| **Authentication** | `androidx.biometric:biometric:1.1.0` + `PinSecurityManager` (Primary & Decoy PINs) |
+| **Camera Capture** | CameraX `1.4.2` (`camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) |
+| **Database** | Room `2.8.0` via KSP `2.0.21-1.0.27` (Schema `v6`, non-destructive `MIGRATION_1_2`..`MIGRATION_5_6`) |
 | **Concurrency** | `kotlinx-coroutines-android:1.9.0` (`Dispatchers.IO` / `Main`) |
 | **Build & SDK** | Gradle `8.9`, AGP `8.7.2`, `minSdk = 26`, `compileSdk = 35`, `targetSdk = 35` |
 
@@ -104,16 +115,16 @@ Most consumer "file locker" apps merely hide files inside shared folders or rena
 bash scripts/check_env.sh
 ```
 
-### 2. Run Unit & End-to-End Tests (`50` Automated Tests)
+### 2. Run Unit, Migration & End-to-End Tests (`89` Automated Tests)
 
-Run all JVM/Robolectric tests (`VaultDatabaseTest`, `CryptoEngineTest`, `PinSecurityManagerTest`, `VaultRepositoryTest`, `VaultViewModelTest`, `VaultEndToEndTest`):
+`bash scripts/run_tests.sh` runs all **89 automated JVM/Robolectric tests across 11 suites** (`VaultDatabaseTest`, `VaultRepositoryTest`, `VaultEndToEndTest`, `CalculatorEngineTest`, `CryptoEngineTest`, `FaceDownPanicEvaluatorTest`, `LauncherDisguiseManagerTest`, `PinSecurityManagerTest`, `PrivateCameraCaptureTest`, `VaultBackupManagerTest`, `VaultViewModelTest`), builds the debug APK (`assembleDebug`), verifies KSP generation of `VaultDatabase_Impl`, and checks core JUnit XML reports (`VaultDatabaseTest`, `CryptoEngineTest`, `VaultRepositoryTest`, `VaultViewModelTest`, `VaultEndToEndTest`):
 
 ```bash
-# Standard Gradle unit & E2E test execution
-./gradlew test
-
-# Or run the full verification script (tests + debug APK + KSP & XML checks)
+# Run full test suite, KSP check, XML verification, and assembleDebug
 bash scripts/run_tests.sh
+
+# Or run JVM unit & E2E tests directly via Gradle
+./gradlew test
 ```
 
 > On Windows PowerShell / CMD, replace `./gradlew` with `.\gradlew.bat` or execute `scripts/run_tests.sh` via Git Bash.
@@ -136,8 +147,16 @@ bash scripts/build_and_watch.sh --watch
 
 ---
 
+## ⚠️ Honest Security Boundaries
+
+- **JVM/Robolectric vs. Hardware TEE Execution**: Automated tests validate `CryptoEngine` `AES-256-GCM` framing, `PBKDF2` derivation/lockouts, Room `v1`–`v6` migrations, `.gbox` round-trips, ViewModel isolation guards, and `MainActivity` window flags/lifecycles using Robolectric and JCE `SecretKey` providers; hardware `AndroidKeyStore` TEE backing and physical CameraX sensor pipelines are exercised on Android devices.
+- **Application-Level Memory Hygiene**: Clearing sensitive arrays via `ByteArray.fill(0)` / `CharArray.fill('\u0000')` minimizes plaintext lifetimes in the managed heap rather than providing OS kernel memory pinning (`mlock`), since ART garbage collection can copy objects before zeroing.
+- **Launcher Camouflage Scope**: `LauncherDisguiseManager` swaps home-screen icons and labels between `.VaultLauncherAlias` and `.CalculatorLauncherAlias`; standard Android System App Info and package inspection continue to identify the installed package (`com.cactus.goponbox`).
+
+---
+
 ## 📚 Documentation & Project History
 
 - [`PLAN.md`](PLAN.md) — Architectural blueprint & incremental engineering plan
 - [`PROGRESS.md`](PROGRESS.md) — Milestone tracking & verification log
-- [`docs/LAYER_0.md`](docs/LAYER_0.md) – [`docs/LAYER_6.md`](docs/LAYER_6.md) — Layer-by-layer build notes (`Layers 0–6`, post-release SAF/restore fixes, custom adaptive launcher branding, `PBKDF2` Vault PIN, and zero-leak in-app viewer all merged on `main`)
+- [`docs/LAYER_0.md`](docs/LAYER_0.md) – [`docs/LAYER_6.md`](docs/LAYER_6.md) — Layer-by-layer architecture notes (`Layers 0–6`, custom launcher branding, `PBKDF2` Primary & Decoy PIN security, zero-leak viewer, offline `.gbox` backup/restore, encrypted notes & standalone folders, Room `v1–v6` non-destructive migrations, orphan blob recovery, face-down panic lock, live `FLAG_SECURE` toggle, calculator disguise, zero-gallery CameraX capture, and break-in audit log + intruder snap on `main`)
