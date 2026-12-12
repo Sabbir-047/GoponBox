@@ -39,6 +39,7 @@ import com.cactus.goponbox.security.KeystoreManager
 import com.cactus.goponbox.security.LauncherDisguiseManager
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.VaultBackupManager
+import com.cactus.goponbox.ui.VaultFolderOverview
 import com.cactus.goponbox.ui.VaultUiState
 import com.cactus.goponbox.ui.VaultViewModel
 import com.cactus.goponbox.ui.VaultViewerContent
@@ -1650,6 +1651,7 @@ class VaultEndToEndTest {
 
             val imageUri = registerSafDocument("grid-img", "Vault_Card.png", "image/png", pngBytes)
             val pdfUri = registerSafDocument("grid-pdf", "Deed_Scan.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            activityViewModel.createFolder("Personal")
             activityViewModel.importDocument(imageUri)
             activityViewModel.importDocument(pdfUri)
             activityViewModel.saveNote("Grid Memo", "Hardware-backed note preview")
@@ -1658,21 +1660,51 @@ class VaultEndToEndTest {
             val pdfDoc = activityViewModel.uiState.value.files.first { it.originalName == "Deed_Scan.pdf" }
             val noteDoc = activityViewModel.uiState.value.files.first { it.isNote }
 
-            // Switch to 2-Column Grid View -> persists and decodes thumbnails in RAM only.
+            // On All tab: symmetric Category & Folder overview in both List and Grid view.
+            assertTrue(activityViewModel.uiState.value.isShowingCategoryOverview)
+            val overviewMap = activityViewModel.uiState.value.categoryOverviews.associate { it.token to it.itemCount }
+            assertEquals(1, overviewMap[VaultUiState.IMAGES_FILTER_TOKEN])
+            assertEquals(0, overviewMap[VaultUiState.VIDEOS_FILTER_TOKEN])
+            assertEquals(0, overviewMap[VaultUiState.AUDIO_FILTER_TOKEN])
+            assertEquals(1, overviewMap[VaultUiState.DOCUMENTS_FILTER_TOKEN])
+            assertEquals(1, overviewMap[VaultUiState.NOTES_FILTER_TOKEN])
+            assertEquals(listOf(VaultFolderOverview("Personal", 0)), activityViewModel.uiState.value.folderOverviews)
+
+            // Search on All exits overview cleanly to show matching encrypted files.
+            activityViewModel.updateSearchQuery("Deed")
+            assertFalse(activityViewModel.uiState.value.isShowingCategoryOverview)
+            assertEquals(listOf("Deed_Scan.pdf"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.updateSearchQuery("")
+            assertTrue(activityViewModel.uiState.value.isShowingCategoryOverview)
+
+            // Switch to 2-Column Grid View -> persists and drills into Images, Documents, Notes.
             activityViewModel.toggleViewMode()
             assertTrue(activityViewModel.uiState.value.isGridView)
             assertTrue(repository.isGridViewEnabled())
 
+            activityViewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
+            assertFalse(activityViewModel.uiState.value.isShowingCategoryOverview)
+            assertEquals(listOf("Vault_Card.png"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
             activityViewModel.requestGridThumbnail(imageDoc)
-            activityViewModel.requestGridThumbnail(pdfDoc)
-            activityViewModel.requestGridThumbnail(noteDoc)
-
             assertNotNull(activityViewModel.uiState.value.gridThumbnails[imageDoc.id])
+
+            activityViewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+            assertEquals(listOf("Deed_Scan.pdf"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.requestGridThumbnail(pdfDoc)
             assertEquals(pdfStubBitmap, activityViewModel.uiState.value.gridThumbnails[pdfDoc.id])
+
+            activityViewModel.selectFolderFilter(VaultUiState.NOTES_FILTER_TOKEN)
+            assertEquals(listOf("Grid Memo"), activityViewModel.uiState.value.filteredFiles.map { it.originalName })
+            activityViewModel.requestGridThumbnail(noteDoc)
             assertEquals("Hardware-backed note preview", activityViewModel.uiState.value.gridNotePreviews[noteDoc.id])
             assertTrue(viewerEphemeralDir.listFiles().isNullOrEmpty())
 
-            // Open an image directly from Grid View via the zero-leak in-app viewer.
+            // Return to All overview cleanly.
+            activityViewModel.selectFolderFilter(null)
+            assertTrue(activityViewModel.uiState.value.isShowingCategoryOverview)
+
+            // Drill into Images and open document via zero-leak in-app viewer.
+            activityViewModel.selectFolderFilter(VaultUiState.IMAGES_FILTER_TOKEN)
             activityViewModel.requestOpenDocument(imageDoc.id)
             assertTrue(activityViewModel.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
             activityViewModel.closeDocumentViewer()

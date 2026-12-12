@@ -1116,6 +1116,94 @@ class VaultViewModel(
     }
 
     /**
+     * Renames an existing folder across persisted folders and active file items cleanly.
+     */
+    fun renameFolder(oldName: String, newName: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before renaming folders.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.renameFolder(oldName, newName, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = { renamedName ->
+                    _uiState.update { state ->
+                        val nextDecoyFolders = if (isDecoySession) {
+                            (state.decoySessionFolders.filterNot { it == oldName } + renamedName).distinct()
+                        } else {
+                            state.decoySessionFolders
+                        }
+                        val nextSelected = if (state.selectedFolder == oldName) {
+                            renamedName
+                        } else {
+                            state.selectedFolder
+                        }
+                        state.copy(
+                            decoySessionFolders = nextDecoyFolders,
+                            selectedFolder = nextSelected,
+                            statusMessage = "Renamed folder to \"$renamedName\"."
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to rename folder.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Removes a folder while keeping any encrypted files inside it safe in the vault.
+     */
+    fun deleteFolder(folderName: String) {
+        if (!_uiState.value.isUnlocked) {
+            _uiState.update {
+                it.copy(errorMessage = "Vault is locked. Authenticate before deleting folders.")
+            }
+            return
+        }
+
+        val isDecoySession = _uiState.value.isDecoySession
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
+            val result = repository.deleteFolder(folderName, isDecoy = isDecoySession)
+            result.fold(
+                onSuccess = {
+                    _uiState.update { state ->
+                        val nextDecoyFolders = if (isDecoySession) {
+                            state.decoySessionFolders.filterNot { it == folderName }
+                        } else {
+                            state.decoySessionFolders
+                        }
+                        val nextSelected = if (state.selectedFolder == folderName) {
+                            null
+                        } else {
+                            state.selectedFolder
+                        }
+                        state.copy(
+                            decoySessionFolders = nextDecoyFolders,
+                            selectedFolder = nextSelected,
+                            statusMessage = "Removed folder \"$folderName\". Items remain safe in vault."
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(errorMessage = error.message ?: "Failed to delete folder.")
+                    }
+                }
+            )
+        }
+    }
+
+    /**
      * Assigns or clears ([folderName] == `null`) the vault folder for [documentId].
      */
     fun updateItemFolder(documentId: String, folderName: String?) {

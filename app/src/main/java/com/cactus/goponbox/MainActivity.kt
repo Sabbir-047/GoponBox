@@ -281,6 +281,8 @@ class MainActivity : FragmentActivity() {
                     onToggleViewMode = viewModel::toggleViewMode,
                     onRequestGridThumbnail = viewModel::requestGridThumbnail,
                     onCreateFolder = viewModel::createFolder,
+                    onRenameFolder = viewModel::renameFolder,
+                    onDeleteFolder = viewModel::deleteFolder,
                     onUpdateItemFolder = viewModel::updateItemFolder,
                     onNewNoteClick = { viewModel.openNewNoteEditor() },
                     onEditNoteFromViewer = viewModel::openEditNoteEditor,

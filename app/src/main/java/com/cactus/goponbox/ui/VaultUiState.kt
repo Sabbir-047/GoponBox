@@ -18,6 +18,17 @@ data class NoteEditorState(
     val isSaving: Boolean = false
 )
 
+data class VaultCategoryOverview(
+    val token: String,
+    val label: String,
+    val itemCount: Int
+)
+
+data class VaultFolderOverview(
+    val name: String,
+    val itemCount: Int
+)
+
 /**
  * Immutable UI state for the গোপনবক্স (GoponBox) vault screen.
  */
@@ -80,6 +91,46 @@ data class VaultUiState(
             )
             .distinct()
             .sortedBy { it.lowercase(Locale.US) }
+
+    val isShowingCategoryOverview: Boolean
+        get() = selectedFolder == null && searchQuery.isBlank()
+
+    val categoryOverviews: List<VaultCategoryOverview>
+        get() = listOf(
+            VaultCategoryOverview(
+                token = IMAGES_FILTER_TOKEN,
+                label = "Images",
+                itemCount = files.count(::matchesImagesFilter)
+            ),
+            VaultCategoryOverview(
+                token = VIDEOS_FILTER_TOKEN,
+                label = "Videos",
+                itemCount = files.count(::matchesVideosFilter)
+            ),
+            VaultCategoryOverview(
+                token = AUDIO_FILTER_TOKEN,
+                label = "Audio",
+                itemCount = files.count(::matchesAudioFilter)
+            ),
+            VaultCategoryOverview(
+                token = DOCUMENTS_FILTER_TOKEN,
+                label = "Documents",
+                itemCount = files.count(::matchesDocumentsFilter)
+            ),
+            VaultCategoryOverview(
+                token = NOTES_FILTER_TOKEN,
+                label = "Notes",
+                itemCount = files.count { it.isNote }
+            )
+        )
+
+    val folderOverviews: List<VaultFolderOverview>
+        get() = availableFolders.map { folder ->
+            VaultFolderOverview(
+                name = folder,
+                itemCount = files.count { it.folderName == folder }
+            )
+        }
 
     /**
      * Returns [files] filtered by [selectedFolder] (`null` = All, virtual media/notes tokens,

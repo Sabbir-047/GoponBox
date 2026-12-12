@@ -259,6 +259,58 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Renames a folder across both persisted `vault_folders` (primary mode) and any assigned
+     * files/notes scoped to [isDecoy].
+     */
+    suspend fun renameFolder(
+        oldName: String,
+        newName: String,
+        isDecoy: Boolean = false
+    ): Result<String> = withContext(ioDispatcher) {
+        try {
+            val normalizedOld = normalizeFolderName(oldName)
+                ?: throw IllegalArgumentException("Source folder name must not be empty.")
+            val normalizedNew = normalizeFolderName(newName)
+                ?: throw IllegalArgumentException("New folder name must not be empty.")
+            require(normalizedOld != normalizedNew) { "Folder name is unchanged." }
+
+            if (!isDecoy) {
+                vaultDao.insertFolder(FolderEntity(name = normalizedNew, createdAt = System.currentTimeMillis()))
+                vaultDao.renameFileFoldersByMode(normalizedOld, normalizedNew, isDecoy = false)
+                vaultDao.deleteFolder(normalizedOld)
+            } else {
+                vaultDao.renameFileFoldersByMode(normalizedOld, normalizedNew, isDecoy = true)
+            }
+            Result.success(normalizedNew)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Deletes a folder definition (primary mode) and unfiles any items inside it so encrypted
+     * files and notes remain intact in the vault.
+     */
+    suspend fun deleteFolder(
+        folderName: String,
+        isDecoy: Boolean = false
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            val normalized = normalizeFolderName(folderName)
+                ?: throw IllegalArgumentException("Folder name must not be empty.")
+            vaultDao.renameFileFoldersByMode(normalized, null, isDecoy = isDecoy)
+            if (!isDecoy) {
+                vaultDao.deleteFolder(normalized)
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
      * Returns a point-in-time snapshot of vault entries for [isDecoy] on [ioDispatcher].
      */
     suspend fun getVaultFilesSnapshot(isDecoy: Boolean = false): List<VaultFileEntity> = withContext(ioDispatcher) {

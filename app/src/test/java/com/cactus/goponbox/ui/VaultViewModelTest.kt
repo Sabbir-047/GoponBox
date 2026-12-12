@@ -1228,6 +1228,58 @@ class VaultViewModelTest {
         }
     }
 
+    @Test
+    fun allTabGroupsCategoriesAndFoldersWithDrillDownAndFolderRenameDelete() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.createFolder("Legal")
+
+        val imgUri = registerSafDocument("photo.png", "image/png", byteArrayOf(1, 2, 3))
+        val pdfUri = registerSafDocument("deed.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+        val audioUri = registerSafDocument("voice.mp3", "audio/mpeg", byteArrayOf(4, 5, 6))
+        viewModel.importDocument(imgUri)
+        viewModel.importDocument(audioUri)
+        viewModel.saveNote("Seed Note", "secret seed text", folderName = "Legal")
+
+        viewModel.selectFolderFilter("Legal")
+        viewModel.importDocument(pdfUri)
+        viewModel.selectFolderFilter(null)
+
+        // 1. On All tab with blank query -> symmetric Category & Folder overview with live counts.
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+        val categories = viewModel.uiState.value.categoryOverviews.associate { it.token to it.itemCount }
+        assertEquals(1, categories[VaultUiState.IMAGES_FILTER_TOKEN])
+        assertEquals(0, categories[VaultUiState.VIDEOS_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.AUDIO_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.DOCUMENTS_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.NOTES_FILTER_TOKEN])
+        assertEquals(listOf(VaultFolderOverview("Legal", 2)), viewModel.uiState.value.folderOverviews)
+
+        // 2. Selecting any category or folder or searching exits overview cleanly and drills down.
+        viewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+        assertFalse(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(listOf("deed.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(null)
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+
+        viewModel.updateSearchQuery("voice")
+        assertFalse(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(listOf("voice.mp3"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+        viewModel.updateSearchQuery("")
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+
+        // 3. Rename & delete folder keep encrypted files intact.
+        viewModel.renameFolder("Legal", "Contracts")
+        assertEquals(listOf(VaultFolderOverview("Contracts", 2)), viewModel.uiState.value.folderOverviews)
+        viewModel.selectFolderFilter("Contracts")
+        assertEquals(2, viewModel.uiState.value.filteredFiles.size)
+
+        viewModel.deleteFolder("Contracts")
+        assertTrue(viewModel.uiState.value.folderOverviews.isEmpty())
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(4, viewModel.uiState.value.files.size)
+    }
+
     class TestDocumentProvider : ContentProvider() {
         private data class Entry(val name: String, val mimeType: String, val size: Long)
 
