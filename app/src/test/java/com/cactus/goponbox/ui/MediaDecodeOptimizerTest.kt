@@ -1,8 +1,12 @@
 package com.cactus.goponbox.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.test.core.app.ApplicationProvider
+import com.cactus.goponbox.data.repository.VaultRepository
 import java.io.ByteArrayOutputStream
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -62,5 +66,37 @@ class MediaDecodeOptimizerTest {
         assertTrue("Sampled width must not exceed maxDimensionPx", (sampled?.width ?: Int.MAX_VALUE) <= 400)
         assertTrue("Sampled height must not exceed maxDimensionPx", (sampled?.height ?: Int.MAX_VALUE) <= 400)
         sampled?.recycle()
+    }
+
+    @Test
+    fun decodeGridThumbnailDownsamplesWithin360AndRejectsEmptyBytes() {
+        assertNull(MediaDecodeOptimizer.decodeGridThumbnail(ByteArray(0)))
+
+        val sourceBitmap = Bitmap.createBitmap(1200, 900, Bitmap.Config.ARGB_8888)
+        val encoded = ByteArrayOutputStream().use { out ->
+            sourceBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        }
+        sourceBitmap.recycle()
+
+        val thumb = MediaDecodeOptimizer.decodeGridThumbnail(encoded, maxDimensionPx = 360)
+        assertNotNull(thumb)
+        assertTrue((thumb?.width ?: Int.MAX_VALUE) <= 360)
+        assertTrue((thumb?.height ?: Int.MAX_VALUE) <= 360)
+        thumb?.recycle()
+    }
+
+    @Test
+    fun renderPdfFirstPageThumbnailHandlesInvalidBytesSafelyAndLeavesNoTempFiles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val ephemeralDir = File(context.cacheDir, VaultRepository.VIEWER_EPHEMERAL_DIR)
+        ephemeralDir.deleteRecursively()
+
+        assertNull(MediaDecodeOptimizer.renderPdfFirstPageThumbnail(context, ByteArray(0)))
+        assertNull(MediaDecodeOptimizer.renderPdfFirstPageThumbnail(context, "not-a-pdf".toByteArray(), 0))
+        assertNull(MediaDecodeOptimizer.renderPdfFirstPageThumbnail(context, "%PDF-corrupt".toByteArray(), 360))
+
+        val lingeringFiles = ephemeralDir.listFiles()?.toList().orEmpty()
+        assertTrue("Ephemeral directory must contain zero lingering thumbnail files", lingeringFiles.isEmpty())
     }
 }

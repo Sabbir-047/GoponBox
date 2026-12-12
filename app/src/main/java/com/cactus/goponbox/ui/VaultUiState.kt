@@ -1,5 +1,6 @@
 package com.cactus.goponbox.ui
 
+import android.graphics.Bitmap
 import android.net.Uri
 import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
@@ -15,6 +16,17 @@ data class NoteEditorState(
     val body: String = "",
     val folderName: String? = null,
     val isSaving: Boolean = false
+)
+
+data class VaultCategoryOverview(
+    val token: String,
+    val label: String,
+    val itemCount: Int
+)
+
+data class VaultFolderOverview(
+    val name: String,
+    val itemCount: Int
 )
 
 /**
@@ -43,6 +55,9 @@ data class VaultUiState(
     val decoySessionFolders: List<String> = emptyList(),
     val searchQuery: String = "",
     val selectedFolder: String? = null,
+    val isGridView: Boolean = false,
+    val gridThumbnails: Map<String, Bitmap> = emptyMap(),
+    val gridNotePreviews: Map<String, String> = emptyMap(),
     val noteEditorState: NoteEditorState? = null,
     val isImporting: Boolean = false,
     val isRestoring: Boolean = false,
@@ -76,6 +91,46 @@ data class VaultUiState(
             )
             .distinct()
             .sortedBy { it.lowercase(Locale.US) }
+
+    val isShowingCategoryOverview: Boolean
+        get() = selectedFolder == null && searchQuery.isBlank()
+
+    val categoryOverviews: List<VaultCategoryOverview>
+        get() = listOf(
+            VaultCategoryOverview(
+                token = IMAGES_FILTER_TOKEN,
+                label = "Images",
+                itemCount = files.count(::matchesImagesFilter)
+            ),
+            VaultCategoryOverview(
+                token = VIDEOS_FILTER_TOKEN,
+                label = "Videos",
+                itemCount = files.count(::matchesVideosFilter)
+            ),
+            VaultCategoryOverview(
+                token = AUDIO_FILTER_TOKEN,
+                label = "Audio",
+                itemCount = files.count(::matchesAudioFilter)
+            ),
+            VaultCategoryOverview(
+                token = DOCUMENTS_FILTER_TOKEN,
+                label = "Documents",
+                itemCount = files.count(::matchesDocumentsFilter)
+            ),
+            VaultCategoryOverview(
+                token = NOTES_FILTER_TOKEN,
+                label = "Notes",
+                itemCount = files.count { it.isNote }
+            )
+        )
+
+    val folderOverviews: List<VaultFolderOverview>
+        get() = availableFolders.map { folder ->
+            VaultFolderOverview(
+                name = folder,
+                itemCount = files.count { it.folderName == folder }
+            )
+        }
 
     /**
      * Returns [files] filtered by [selectedFolder] (`null` = All, virtual media/notes tokens,

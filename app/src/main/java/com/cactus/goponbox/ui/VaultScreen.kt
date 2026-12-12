@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,6 +30,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,9 +42,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -51,21 +57,28 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
@@ -75,6 +88,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -108,6 +123,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -237,7 +254,11 @@ fun VaultRootScreen(
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFolder: (String?) -> Unit = {},
+    onToggleViewMode: () -> Unit = {},
+    onRequestGridThumbnail: (VaultFileEntity) -> Unit = {},
     onCreateFolder: (String) -> Unit = {},
+    onRenameFolder: (String, String) -> Unit = { _, _ -> },
+    onDeleteFolder: (String) -> Unit = {},
     onUpdateItemFolder: (String, String?) -> Unit = { _, _ -> },
     onNewNoteClick: () -> Unit = {},
     onEditNoteFromViewer: (String) -> Unit = {},
@@ -301,7 +322,11 @@ fun VaultRootScreen(
                     onLockClick = onLockClick,
                     onSearchQueryChange = onSearchQueryChange,
                     onSelectFolder = onSelectFolder,
+                    onToggleViewMode = onToggleViewMode,
+                    onRequestGridThumbnail = onRequestGridThumbnail,
                     onCreateFolder = onCreateFolder,
+                    onRenameFolder = onRenameFolder,
+                    onDeleteFolder = onDeleteFolder,
                     onUpdateItemFolder = onUpdateItemFolder,
                     onNewNoteClick = onNewNoteClick,
                     onPrivateCameraClick = onPrivateCameraClick,
@@ -755,7 +780,11 @@ private fun UnlockedVaultScreen(
     onLockClick: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectFolder: (String?) -> Unit,
+    onToggleViewMode: () -> Unit,
+    onRequestGridThumbnail: (VaultFileEntity) -> Unit,
     onCreateFolder: (String) -> Unit,
+    onRenameFolder: (String, String) -> Unit,
+    onDeleteFolder: (String) -> Unit,
     onUpdateItemFolder: (String, String?) -> Unit,
     onNewNoteClick: () -> Unit,
     onPrivateCameraClick: () -> Unit,
@@ -786,6 +815,8 @@ private fun UnlockedVaultScreen(
     var pendingDeleteTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingFolderTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
+    var pendingRenameFolder by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteFolder by remember { mutableStateOf<String?>(null) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var showLocalUserProfileDialog by remember { mutableStateOf(false) }
     var showBackupRestoreDialog by remember { mutableStateOf(false) }
@@ -840,6 +871,21 @@ private fun UnlockedVaultScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        IconButton(onClick = onToggleViewMode) {
+                            Icon(
+                                imageVector = if (uiState.isGridView) {
+                                    Icons.AutoMirrored.Rounded.ViewList
+                                } else {
+                                    Icons.Rounded.GridView
+                                },
+                                contentDescription = if (uiState.isGridView) {
+                                    "Switch to List View"
+                                } else {
+                                    "Switch to Grid View"
+                                },
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         IconButton(onClick = onLockClick) {
                             Icon(
                                 imageVector = Icons.Rounded.Lock,
@@ -1096,7 +1142,57 @@ private fun UnlockedVaultScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (filteredFiles.isEmpty()) {
+            if (uiState.isShowingCategoryOverview) {
+                val categoryOverviews = uiState.categoryOverviews
+                val folderOverviews = uiState.folderOverviews
+                if (uiState.isGridView) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(bottom = 156.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        gridItems(categoryOverviews, key = { "cat_grid_${it.token}" }) { category ->
+                            VaultCategoryGridCard(
+                                category = category,
+                                onClick = { onSelectFolder(category.token) }
+                            )
+                        }
+                        gridItems(folderOverviews, key = { "folder_grid_${it.name}" }) { folder ->
+                            VaultGridFolderCard(
+                                folderName = folder.name,
+                                itemCount = folder.itemCount,
+                                onClick = { onSelectFolder(folder.name) },
+                                onRenameClick = { pendingRenameFolder = folder.name },
+                                onDeleteClick = { pendingDeleteFolder = folder.name }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 156.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(categoryOverviews, key = { "cat_list_${it.token}" }) { category ->
+                            VaultCategoryListCard(
+                                category = category,
+                                onClick = { onSelectFolder(category.token) }
+                            )
+                        }
+                        items(folderOverviews, key = { "folder_list_${it.name}" }) { folder ->
+                            VaultListFolderCard(
+                                folderName = folder.name,
+                                itemCount = folder.itemCount,
+                                onClick = { onSelectFolder(folder.name) },
+                                onRenameClick = { pendingRenameFolder = folder.name },
+                                onDeleteClick = { pendingDeleteFolder = folder.name }
+                            )
+                        }
+                    }
+                }
+            } else if (filteredFiles.isEmpty()) {
                 val (emptyTitle, emptySubtitle) = when {
                     uiState.files.isEmpty() ->
                         "Your vault is empty" to "Tap \"+ New Note\" or \"Import Document\" to store encrypted items."
@@ -1153,6 +1249,40 @@ private fun UnlockedVaultScreen(
                         )
                     }
                 }
+            } else if (uiState.isGridView) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 156.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    gridItems(filteredFiles, key = { it.id }) { file ->
+                        if (file.isNote) {
+                            VaultGridNoteCard(
+                                file = file,
+                                previewText = uiState.gridNotePreviews[file.id],
+                                isBusy = uiState.activeFileId == file.id,
+                                onRequestPreview = { onRequestGridThumbnail(file) },
+                                onOpenClick = { onOpenDocument(file.id) },
+                                onFolderClick = { pendingFolderTarget = file },
+                                onRestoreClick = { pendingRestoreTarget = file },
+                                onDeleteClick = { pendingDeleteTarget = file }
+                            )
+                        } else {
+                            VaultGridMediaDocumentCard(
+                                file = file,
+                                thumbnail = uiState.gridThumbnails[file.id],
+                                isBusy = uiState.activeFileId == file.id,
+                                onRequestThumbnail = { onRequestGridThumbnail(file) },
+                                onOpenClick = { onOpenDocument(file.id) },
+                                onFolderClick = { pendingFolderTarget = file },
+                                onRestoreClick = { pendingRestoreTarget = file },
+                                onDeleteClick = { pendingDeleteTarget = file }
+                            )
+                        }
+                    }
+                }
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1180,6 +1310,44 @@ private fun UnlockedVaultScreen(
             onConfirmCreate = { folderName ->
                 onCreateFolder(folderName)
                 showCreateFolderDialog = false
+            }
+        )
+    }
+
+    pendingRenameFolder?.let { oldFolderName ->
+        RenameFolderDialog(
+            currentName = oldFolderName,
+            onDismiss = { pendingRenameFolder = null },
+            onConfirmRename = { newFolderName ->
+                onRenameFolder(oldFolderName, newFolderName)
+                pendingRenameFolder = null
+            }
+        )
+    }
+
+    pendingDeleteFolder?.let { folderToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteFolder = null },
+            title = { Text("Delete Folder?") },
+            text = {
+                Text(
+                    text = "Remove folder \"$folderToDelete\"? Any encrypted files and notes inside will remain safely stored in your vault."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteFolder(folderToDelete)
+                        pendingDeleteFolder = null
+                    }
+                ) {
+                    Text("Delete Folder", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteFolder = null }) {
+                    Text("Cancel")
+                }
             }
         )
     }
@@ -2847,6 +3015,73 @@ private fun CreateFolderDialog(
 }
 
 @Composable
+private fun RenameFolderDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onConfirmRename: (String) -> Unit
+) {
+    var folderNameInput by remember(currentName) { mutableStateOf(currentName) }
+    var localError by remember(currentName) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename Folder") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = folderNameInput,
+                    onValueChange = {
+                        folderNameInput = it
+                        localError = null
+                    },
+                    label = { Text("Folder name") },
+                    singleLine = true,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                localError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = folderNameInput.trim()
+                    when {
+                        trimmed.isEmpty() ->
+                            localError = "Folder name must not be empty."
+                        VaultUiState.isVirtualFilterToken(trimmed) ->
+                            localError = "That folder name is reserved."
+                        trimmed == currentName ->
+                            localError = "Enter a different folder name."
+                        else ->
+                            onConfirmRename(trimmed)
+                    }
+                }
+            ) {
+                Text("Rename", color = MaterialTheme.colorScheme.primary)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
 private fun MoveToFolderDialog(
     document: VaultFileEntity,
     availableFolders: List<String>,
@@ -3116,6 +3351,631 @@ private fun VaultDocumentCard(
             }
         }
     }
+}
+
+private fun overviewCategoryIcon(token: String): androidx.compose.ui.graphics.vector.ImageVector {
+    return when (token) {
+        VaultUiState.IMAGES_FILTER_TOKEN -> Icons.Rounded.Image
+        VaultUiState.VIDEOS_FILTER_TOKEN -> Icons.Rounded.VideoLibrary
+        VaultUiState.AUDIO_FILTER_TOKEN -> Icons.Rounded.AudioFile
+        VaultUiState.NOTES_FILTER_TOKEN -> Icons.Rounded.StickyNote2
+        else -> Icons.Rounded.Description
+    }
+}
+
+@Composable
+private fun VaultCategoryGridCard(
+    category: VaultCategoryOverview,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(132.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(44.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = overviewCategoryIcon(category.token),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+            Column {
+                Text(
+                    text = category.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${category.itemCount} item${if (category.itemCount == 1) "" else "s"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultCategoryListCard(
+    category: VaultCategoryOverview,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = overviewCategoryIcon(category.token),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = category.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${category.itemCount} item${if (category.itemCount == 1) "" else "s"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultGridFolderCard(
+    folderName: String,
+    itemCount: Int,
+    onClick: () -> Unit,
+    onRenameClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(132.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+                VaultFolderOverflowMenu(
+                    folderName = folderName,
+                    onRenameClick = onRenameClick,
+                    onDeleteClick = onDeleteClick
+                )
+            }
+            Column(modifier = Modifier.padding(end = 8.dp)) {
+                Text(
+                    text = folderName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$itemCount item${if (itemCount == 1) "" else "s"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultListFolderCard(
+    folderName: String,
+    itemCount: Int,
+    onClick: () -> Unit,
+    onRenameClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = folderName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$itemCount item${if (itemCount == 1) "" else "s"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+            VaultFolderOverflowMenu(
+                folderName = folderName,
+                onRenameClick = onRenameClick,
+                onDeleteClick = onDeleteClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultFolderOverflowMenu(
+    folderName: String,
+    onRenameClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "Folder options for $folderName",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text("Rename Folder") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onRenameClick()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Delete Folder", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onDeleteClick()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultGridMediaDocumentCard(
+    file: VaultFileEntity,
+    thumbnail: android.graphics.Bitmap?,
+    isBusy: Boolean,
+    onRequestThumbnail: () -> Unit,
+    onOpenClick: () -> Unit,
+    onFolderClick: () -> Unit,
+    onRestoreClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    val isImage = file.mimeType.startsWith("image/", ignoreCase = true)
+    val isPdf = file.mimeType.equals("application/pdf", ignoreCase = true)
+    LaunchedEffect(file.id) {
+        if (isImage || isPdf) {
+            onRequestThumbnail()
+        }
+    }
+
+    val typeIcon = when {
+        isImage -> Icons.Rounded.Image
+        isPdf -> Icons.Rounded.PictureAsPdf
+        file.mimeType.startsWith("video/", ignoreCase = true) -> Icons.Rounded.VideoFile
+        file.mimeType.startsWith("audio/", ignoreCase = true) -> Icons.Rounded.AudioFile
+        else -> Icons.Rounded.Description
+    }
+
+    Surface(
+        onClick = onOpenClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(196.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(124.dp)
+                    .padding(6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail.asImageBitmap(),
+                        contentDescription = file.originalName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = typeIcon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(36.dp)
+                    )
+                }
+
+                if (isBusy) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .size(24.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = file.originalName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${formatReadableSize(file.fileSizeBytes)} • ${formatShortDate(file.createdAt)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                VaultCardOverflowMenu(
+                    fileName = file.originalName,
+                    onFolderClick = onFolderClick,
+                    onRestoreClick = onRestoreClick,
+                    onDeleteClick = onDeleteClick
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultGridNoteCard(
+    file: VaultFileEntity,
+    previewText: String?,
+    isBusy: Boolean,
+    onRequestPreview: () -> Unit,
+    onOpenClick: () -> Unit,
+    onFolderClick: () -> Unit,
+    onRestoreClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    LaunchedEffect(file.id) {
+        onRequestPreview()
+    }
+
+    Surface(
+        onClick = onOpenClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(196.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "NOTE",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    VaultCardOverflowMenu(
+                        fileName = file.originalName,
+                        onFolderClick = onFolderClick,
+                        onRestoreClick = onRestoreClick,
+                        onDeleteClick = onDeleteClick
+                    )
+                }
+            }
+
+            Text(
+                text = file.originalName,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+
+            Text(
+                text = formatShortDate(file.createdAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+
+            Text(
+                text = previewText?.takeIf { it.isNotBlank() } ?: "Encrypted note content",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultCardOverflowMenu(
+    fileName: String,
+    onFolderClick: () -> Unit,
+    onRestoreClick: () -> Unit,
+    onDeleteClick: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(32.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "More actions for $fileName",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text("Restore to Device") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onRestoreClick()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Move to Folder") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.DriveFileMove,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onFolderClick()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onDeleteClick()
+                }
+            )
+        }
+    }
+}
+
+private fun formatShortDate(timestampMs: Long): String {
+    return SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestampMs))
 }
 
 private fun shortMimeLabel(mimeType: String): String {

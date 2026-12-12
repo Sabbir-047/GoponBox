@@ -63,6 +63,12 @@ interface VaultDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertFolder(folder: FolderEntity)
 
+    @Query("DELETE FROM vault_folders WHERE name = :folderName")
+    suspend fun deleteFolder(folderName: String): Int
+
+    @Query("UPDATE vault_files SET folderName = :newName WHERE folderName = :oldName AND isDecoy = :isDecoy")
+    suspend fun renameFileFoldersByMode(oldName: String, newName: String?, isDecoy: Boolean): Int
+
     @Query(
         """
         SELECT name FROM vault_folders WHERE :isDecoy = 0

@@ -5,8 +5,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import java.io.ByteArrayOutputStream
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.Room
@@ -1120,6 +1122,162 @@ class VaultViewModelTest {
         viewModel.importDocument(ticketUri)
         val storedTicket = viewModel.uiState.value.files.first { it.originalName == "Ticket.pdf" }
         assertEquals("Trips", storedTicket.folderName)
+    }
+
+    @Test
+    fun gridViewTogglePersistsPreferenceCachesThumbnailsInMemoryAndClearsOnLockOrListSwitch() = runTest(testDispatcher) {
+        val pdfStubBitmap = Bitmap.createBitmap(64, 96, Bitmap.Config.ARGB_8888)
+        val gridStore = ViewModelStore()
+        try {
+            val gridVm = ViewModelProvider(
+                gridStore,
+                VaultViewModel.provideFactory(
+                    repository = repository,
+                    biometricAuthManager = BiometricAuthManager(),
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = testDispatcher,
+                    launcherDisguiseManager = launcherDisguiseManager,
+                    pdfThumbnailRenderer = { _, pdfBytes, _ ->
+                        if (pdfBytes.decodeToString().startsWith("%PDF-")) pdfStubBitmap else null
+                    }
+                )
+            )[VaultViewModel::class.java]
+
+            assertFalse(gridVm.uiState.value.isGridView)
+            assertFalse(repository.isGridViewEnabled())
+
+            gridVm.onAuthenticationSucceeded()
+            gridVm.toggleViewMode()
+            assertTrue(gridVm.uiState.value.isGridView)
+            assertTrue(repository.isGridViewEnabled())
+
+            val sourceBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            val pngBytes = ByteArrayOutputStream().use { out ->
+                sourceBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            }
+            sourceBitmap.recycle()
+
+            val imageUri = registerSafDocument("Grid_Photo.png", "image/png", pngBytes)
+            val pdfUri = registerSafDocument("Grid_Contract.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+            gridVm.importDocument(imageUri)
+            gridVm.importDocument(pdfUri)
+            gridVm.saveNote("Grid Secret Note", "First line\nSecond line of secret note")
+
+            val imageDoc = gridVm.uiState.value.files.first { it.originalName == "Grid_Photo.png" }
+            val pdfDoc = gridVm.uiState.value.files.first { it.originalName == "Grid_Contract.pdf" }
+            val noteDoc = gridVm.uiState.value.files.first { it.isNote }
+
+            gridVm.requestGridThumbnail(imageDoc)
+            gridVm.requestGridThumbnail(pdfDoc)
+            gridVm.requestGridThumbnail(noteDoc)
+
+            assertNotNull(gridVm.uiState.value.gridThumbnails[imageDoc.id])
+            assertEquals(pdfStubBitmap, gridVm.uiState.value.gridThumbnails[pdfDoc.id])
+            assertEquals(
+                "First line Second line of secret note",
+                gridVm.uiState.value.gridNotePreviews[noteDoc.id]
+            )
+            assertTrue(
+                "Grid thumbnails must never write files to viewer_ephemeral cache",
+                viewerEphemeralDir.listFiles().isNullOrEmpty()
+            )
+            assertTrue(
+                "Grid thumbnails must never write files to decrypted_temp cache",
+                tempDecryptedDir.listFiles().isNullOrEmpty()
+            )
+
+            // Switching back to List View clears in-memory caches immediately.
+            gridVm.toggleViewMode()
+            assertFalse(gridVm.uiState.value.isGridView)
+            assertFalse(repository.isGridViewEnabled())
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(gridVm.uiState.value.gridNotePreviews.isEmpty())
+
+            // Re-enable Grid View, repopulate cache, and verify lockVault() wipes caches & blocks decoding.
+            gridVm.setGridView(true)
+            gridVm.requestGridThumbnail(imageDoc)
+            gridVm.requestGridThumbnail(noteDoc)
+            assertFalse(gridVm.uiState.value.gridThumbnails.isEmpty())
+
+            gridVm.lockVault()
+            assertFalse(gridVm.uiState.value.isUnlocked)
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+            assertTrue(gridVm.uiState.value.gridNotePreviews.isEmpty())
+            gridVm.requestGridThumbnail(imageDoc)
+            assertTrue(gridVm.uiState.value.gridThumbnails.isEmpty())
+
+            // Fresh ViewModel restores persisted isGridView == true preference.
+            val restoredStore = ViewModelStore()
+            try {
+                val restoredVm = ViewModelProvider(
+                    restoredStore,
+                    VaultViewModel.provideFactory(
+                        repository = repository,
+                        biometricAuthManager = BiometricAuthManager(),
+                        pinSecurityManager = pinSecurityManager,
+                        ioDispatcher = testDispatcher
+                    )
+                )[VaultViewModel::class.java]
+                assertTrue(restoredVm.uiState.value.isGridView)
+            } finally {
+                restoredStore.clear()
+            }
+        } finally {
+            gridStore.clear()
+        }
+    }
+
+    @Test
+    fun allTabGroupsCategoriesAndFoldersWithDrillDownAndFolderRenameDelete() = runTest(testDispatcher) {
+        viewModel.onAuthenticationSucceeded()
+        viewModel.createFolder("Legal")
+
+        val imgUri = registerSafDocument("photo.png", "image/png", byteArrayOf(1, 2, 3))
+        val pdfUri = registerSafDocument("deed.pdf", "application/pdf", "%PDF-1.7".toByteArray())
+        val audioUri = registerSafDocument("voice.mp3", "audio/mpeg", byteArrayOf(4, 5, 6))
+        viewModel.importDocument(imgUri)
+        viewModel.importDocument(audioUri)
+        viewModel.saveNote("Seed Note", "secret seed text", folderName = "Legal")
+
+        viewModel.selectFolderFilter("Legal")
+        viewModel.importDocument(pdfUri)
+        viewModel.selectFolderFilter(null)
+
+        // 1. On All tab with blank query -> symmetric Category & Folder overview with live counts.
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+        val categories = viewModel.uiState.value.categoryOverviews.associate { it.token to it.itemCount }
+        assertEquals(1, categories[VaultUiState.IMAGES_FILTER_TOKEN])
+        assertEquals(0, categories[VaultUiState.VIDEOS_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.AUDIO_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.DOCUMENTS_FILTER_TOKEN])
+        assertEquals(1, categories[VaultUiState.NOTES_FILTER_TOKEN])
+        assertEquals(listOf(VaultFolderOverview("Legal", 2)), viewModel.uiState.value.folderOverviews)
+
+        // 2. Selecting any category or folder or searching exits overview cleanly and drills down.
+        viewModel.selectFolderFilter(VaultUiState.DOCUMENTS_FILTER_TOKEN)
+        assertFalse(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(listOf("deed.pdf"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+
+        viewModel.selectFolderFilter(null)
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+
+        viewModel.updateSearchQuery("voice")
+        assertFalse(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(listOf("voice.mp3"), viewModel.uiState.value.filteredFiles.map { it.originalName })
+        viewModel.updateSearchQuery("")
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+
+        // 3. Rename & delete folder keep encrypted files intact.
+        viewModel.renameFolder("Legal", "Contracts")
+        assertEquals(listOf(VaultFolderOverview("Contracts", 2)), viewModel.uiState.value.folderOverviews)
+        viewModel.selectFolderFilter("Contracts")
+        assertEquals(2, viewModel.uiState.value.filteredFiles.size)
+
+        viewModel.deleteFolder("Contracts")
+        assertTrue(viewModel.uiState.value.folderOverviews.isEmpty())
+        assertTrue(viewModel.uiState.value.isShowingCategoryOverview)
+        assertEquals(4, viewModel.uiState.value.files.size)
     }
 
     class TestDocumentProvider : ContentProvider() {

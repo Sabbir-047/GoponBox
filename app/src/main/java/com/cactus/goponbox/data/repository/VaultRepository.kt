@@ -143,6 +143,21 @@ class VaultRepository internal constructor(
     }
 
     /**
+     * Returns whether the Home Grid View layout is enabled (`false` by default).
+     */
+    fun isGridViewEnabled(): Boolean =
+        securityPrefs.getBoolean(KEY_GRID_VIEW_ENABLED, false)
+
+    /**
+     * Persists the user's Home Grid / List View preference cleanly across restarts.
+     */
+    fun setGridViewEnabled(enabled: Boolean) {
+        securityPrefs.edit().putBoolean(KEY_GRID_VIEW_ENABLED, enabled).commit()
+    }
+
+    internal fun applicationContext(): Context = appContext
+
+    /**
      * Records a failed vault PIN attempt in the Room break-in audit log and returns the new row ID.
      */
     suspend fun recordFailedPinAttempt(
@@ -237,6 +252,58 @@ class VaultRepository internal constructor(
                 vaultDao.insertFolder(FolderEntity(name = normalized, createdAt = System.currentTimeMillis()))
             }
             Result.success(normalized)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Renames a folder across both persisted `vault_folders` (primary mode) and any assigned
+     * files/notes scoped to [isDecoy].
+     */
+    suspend fun renameFolder(
+        oldName: String,
+        newName: String,
+        isDecoy: Boolean = false
+    ): Result<String> = withContext(ioDispatcher) {
+        try {
+            val normalizedOld = normalizeFolderName(oldName)
+                ?: throw IllegalArgumentException("Source folder name must not be empty.")
+            val normalizedNew = normalizeFolderName(newName)
+                ?: throw IllegalArgumentException("New folder name must not be empty.")
+            require(normalizedOld != normalizedNew) { "Folder name is unchanged." }
+
+            if (!isDecoy) {
+                vaultDao.insertFolder(FolderEntity(name = normalizedNew, createdAt = System.currentTimeMillis()))
+                vaultDao.renameFileFoldersByMode(normalizedOld, normalizedNew, isDecoy = false)
+                vaultDao.deleteFolder(normalizedOld)
+            } else {
+                vaultDao.renameFileFoldersByMode(normalizedOld, normalizedNew, isDecoy = true)
+            }
+            Result.success(normalizedNew)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Deletes a folder definition (primary mode) and unfiles any items inside it so encrypted
+     * files and notes remain intact in the vault.
+     */
+    suspend fun deleteFolder(
+        folderName: String,
+        isDecoy: Boolean = false
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            val normalized = normalizeFolderName(folderName)
+                ?: throw IllegalArgumentException("Folder name must not be empty.")
+            vaultDao.renameFileFoldersByMode(normalized, null, isDecoy = isDecoy)
+            if (!isDecoy) {
+                vaultDao.deleteFolder(normalized)
+            }
+            Result.success(Unit)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             Result.failure(t)
@@ -667,6 +734,14 @@ class VaultRepository internal constructor(
         }
         buffer.toByteArray()
     }
+
+    /**
+     * Alias delegating to [decryptDocumentBytes] for in-memory preview and thumbnail decoding.
+     */
+    suspend fun readDecryptedBytes(
+        documentId: String,
+        isDecoy: Boolean? = null
+    ): ByteArray = decryptDocumentBytes(documentId, isDecoy)
 
     /**
      * Decrypts a PDF document into a private ephemeral file inside `cacheDir/viewer_ephemeral`
@@ -1280,6 +1355,7 @@ class VaultRepository internal constructor(
         private const val KEY_PANIC_LOCK_ENABLED = "panic_lock_enabled"
         private const val KEY_SCREEN_PROTECTION_ENABLED = "screen_protection_enabled"
         private const val KEY_INTRUDER_SNAP_ENABLED = "intruder_snap_enabled"
+        private const val KEY_GRID_VIEW_ENABLED = "grid_view_enabled"
         private const val MAX_NOTE_TITLE_LENGTH = 120
         private const val MAX_FOLDER_NAME_LENGTH = 48
         private const val MAX_IN_MEMORY_HINT_BYTES = 16 * 1024 * 1024
