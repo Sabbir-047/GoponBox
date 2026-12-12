@@ -54,6 +54,8 @@ data class VaultUiState(
     val pendingMediaDeleteUri: Uri? = null,
     val pendingMediaDeleteName: String? = null,
     val pendingRestoreDocument: VaultFileEntity? = null,
+    val isLoadingPreview: Boolean = false,
+    val loadingPreviewDocument: VaultFileEntity? = null,
     val activeViewerContent: VaultViewerContent? = null,
     val isBackingUp: Boolean = false,
     val isRestoringBackup: Boolean = false,

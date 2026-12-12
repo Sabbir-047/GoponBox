@@ -26,7 +26,9 @@ import javax.crypto.SecretKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -982,6 +984,73 @@ class VaultViewModelTest {
         viewModel.emptyTrash()
         assertTrue(viewModel.uiState.value.trashedFiles.isEmpty())
         assertFalse(File(vaultBlobsDir, secondDoc.encryptedFileName).exists())
+    }
+
+    @Test
+    fun requestOpenDocumentShowsInstantLoadingPreviewAndCancelsCleanlyOnCloseOrLock() = runTest {
+        val pausedIoDispatcher = StandardTestDispatcher(testScheduler)
+        val slowRepo = VaultRepository(
+            context = context,
+            vaultDao = database.vaultDao(),
+            cryptoEngine = cryptoEngine,
+            ioDispatcher = pausedIoDispatcher,
+            fileUriResolver = { file -> Uri.fromFile(file) }
+        )
+        val slowStore = ViewModelStore()
+        try {
+            val slowVm = ViewModelProvider(
+                slowStore,
+                VaultViewModel.provideFactory(
+                    repository = slowRepo,
+                    biometricAuthManager = BiometricAuthManager(),
+                    pinSecurityManager = pinSecurityManager,
+                    ioDispatcher = pausedIoDispatcher
+                )
+            )[VaultViewModel::class.java]
+
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
+            val savedImage = slowRepo.importDecryptedBytes(
+                originalName = "HighRes_Photo.png",
+                mimeType = "image/png",
+                payload = pngBytes
+            )
+            slowVm.onAuthenticationSucceeded()
+            advanceUntilIdle()
+
+            // Immediately upon tapping a document, preview loading opens synchronously before IO finishes.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            assertEquals(savedImage.id, slowVm.uiState.value.loadingPreviewDocument?.id)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+
+            // Advancing IO completes decryption and populates activeViewerContent cleanly.
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertTrue(slowVm.uiState.value.activeViewerContent is VaultViewerContent.ImageContent)
+            slowVm.closeDocumentViewer()
+
+            // Cancelling while still decrypting cleanly resets loading state without surfacing stale viewer.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            slowVm.closeDocumentViewer()
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+
+            // Locking vault mid-load also cancels cleanly and wipes loading state.
+            slowVm.requestOpenDocument(savedImage.id)
+            assertTrue(slowVm.uiState.value.isLoadingPreview)
+            slowVm.lockVault()
+            advanceUntilIdle()
+            assertFalse(slowVm.uiState.value.isUnlocked)
+            assertFalse(slowVm.uiState.value.isLoadingPreview)
+            assertNull(slowVm.uiState.value.loadingPreviewDocument)
+            assertNull(slowVm.uiState.value.activeViewerContent)
+        } finally {
+            slowStore.clear()
+        }
     }
 
     class TestDocumentProvider : ContentProvider() {

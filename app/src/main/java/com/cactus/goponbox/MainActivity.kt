@@ -296,6 +296,9 @@ class MainActivity : FragmentActivity() {
                     onOpenDocumentExternally = viewModel::openDocumentExternally,
                     onRestoreDocument = viewModel::requestRestoreDocument,
                     onDeleteDocument = viewModel::deleteDocument,
+                    onRestoreTrashedFile = viewModel::restoreTrashedFile,
+                    onPermanentlyDeleteTrashedFile = viewModel::permanentlyDeleteTrashedFile,
+                    onEmptyTrash = viewModel::emptyTrash,
                     onClearMessages = viewModel::clearMessages
                 )
             }

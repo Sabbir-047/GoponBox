@@ -64,6 +64,7 @@ class VaultViewModel(
     val uiState: StateFlow<VaultUiState> = _uiState.asStateFlow()
 
     private var cooldownTickerJob: Job? = null
+    private var viewerLoadJob: Job? = null
     private var pendingExportPassphrase: CharArray? = null
 
     init {
@@ -794,6 +795,8 @@ class VaultViewModel(
      */
     fun lockVault() {
         val previousViewer = _uiState.value.activeViewerContent
+        viewerLoadJob?.cancel()
+        viewerLoadJob = null
         pendingExportPassphrase?.fill('\u0000')
         pendingExportPassphrase = null
         cooldownTickerJob?.cancel()
@@ -815,6 +818,8 @@ class VaultViewModel(
                 isBackingUp = false,
                 isRestoringBackup = false,
                 activeFileId = null,
+                isLoadingPreview = false,
+                loadingPreviewDocument = null,
                 activeViewerContent = null,
                 errorMessage = null,
                 statusMessage = null,
@@ -1393,17 +1398,20 @@ class VaultViewModel(
 
         val isDecoySession = _uiState.value.isDecoySession
         val previousViewer = _uiState.value.activeViewerContent
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    activeFileId = fileId,
-                    activeViewerContent = null,
-                    errorMessage = null,
-                    statusMessage = null
-                )
-            }
-            previousViewer?.dispose()
+        viewerLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeFileId = fileId,
+                isLoadingPreview = true,
+                loadingPreviewDocument = targetEntity,
+                activeViewerContent = null,
+                errorMessage = null,
+                statusMessage = null
+            )
+        }
+        previousViewer?.dispose()
 
+        viewerLoadJob = viewModelScope.launch {
             try {
                 val viewerContent: VaultViewerContent = when (
                     val format = classifyViewerFormat(targetEntity.mimeType, targetEntity.originalName)
@@ -1446,16 +1454,26 @@ class VaultViewModel(
                 _uiState.update {
                     it.copy(
                         activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null,
                         activeViewerContent = viewerContent
                     )
                 }
             } catch (e: CancellationException) {
-                _uiState.update { it.copy(activeFileId = null) }
+                _uiState.update {
+                    it.copy(
+                        activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null
+                    )
+                }
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
                         activeFileId = null,
+                        isLoadingPreview = false,
+                        loadingPreviewDocument = null,
                         activeViewerContent = null,
                         errorMessage = t.message ?: "Failed to decrypt document."
                     )
@@ -1469,9 +1487,18 @@ class VaultViewModel(
      * ephemeral PDF file immediately.
      */
     fun closeDocumentViewer() {
-        val currentViewer = _uiState.value.activeViewerContent ?: return
-        _uiState.update { it.copy(activeViewerContent = null) }
-        currentViewer.dispose()
+        viewerLoadJob?.cancel()
+        viewerLoadJob = null
+        val currentViewer = _uiState.value.activeViewerContent
+        _uiState.update {
+            it.copy(
+                activeFileId = null,
+                isLoadingPreview = false,
+                loadingPreviewDocument = null,
+                activeViewerContent = null
+            )
+        }
+        currentViewer?.dispose()
         viewModelScope.launch {
             repository.clearViewerEphemeralFiles()
         }

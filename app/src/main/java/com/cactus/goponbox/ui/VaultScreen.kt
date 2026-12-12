@@ -36,11 +36,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
@@ -54,9 +56,9 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Pin
+import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -65,9 +67,9 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -76,6 +78,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -99,6 +102,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -116,6 +121,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cactus.goponbox.R
 import com.cactus.goponbox.data.db.BreakInLogEntity
 import com.cactus.goponbox.data.db.VaultFileEntity
+import com.cactus.goponbox.data.repository.VaultRepository
 import com.cactus.goponbox.security.CalculatorEngine
 import com.cactus.goponbox.security.PinSecurityManager
 import com.cactus.goponbox.security.PrivateCameraCapture
@@ -238,6 +244,9 @@ fun VaultRootScreen(
     onOpenDocumentExternally: (String) -> Unit = {},
     onRestoreDocument: (String) -> Unit = {},
     onDeleteDocument: (String) -> Unit,
+    onRestoreTrashedFile: (String) -> Unit = {},
+    onPermanentlyDeleteTrashedFile: (String) -> Unit = {},
+    onEmptyTrash: () -> Unit = {},
     onClearMessages: () -> Unit
 ) {
     Surface(
@@ -264,13 +273,18 @@ fun VaultRootScreen(
             }
         } else {
             val viewerContent = uiState.activeViewerContent
-            if (viewerContent != null) {
+            val loadingPreviewDoc = uiState.loadingPreviewDocument
+            if (viewerContent != null || (uiState.isLoadingPreview && loadingPreviewDoc != null)) {
                 InAppDocumentViewer(
                     content = viewerContent,
+                    loadingDocument = loadingPreviewDoc,
+                    isLoadingPreview = uiState.isLoadingPreview || viewerContent == null,
                     onClose = onCloseViewer,
                     onLockVault = onLockClick,
                     onOpenExternally = onOpenDocumentExternally,
-                    onEditNote = { onEditNoteFromViewer(viewerContent.document.id) }
+                    onEditNote = {
+                        viewerContent?.document?.id?.let(onEditNoteFromViewer)
+                    }
                 )
             } else {
                 UnlockedVaultScreen(
@@ -286,6 +300,9 @@ fun VaultRootScreen(
                     onOpenDocument = onOpenDocument,
                     onRestoreDocument = onRestoreDocument,
                     onDeleteDocument = onDeleteDocument,
+                    onRestoreTrashedFile = onRestoreTrashedFile,
+                    onPermanentlyDeleteTrashedFile = onPermanentlyDeleteTrashedFile,
+                    onEmptyTrash = onEmptyTrash,
                     onSetVaultPin = onSetVaultPin,
                     onRemoveVaultPin = onRemoveVaultPin,
                     onSetDecoyPin = onSetDecoyPin,
@@ -737,6 +754,9 @@ private fun UnlockedVaultScreen(
     onOpenDocument: (String) -> Unit,
     onRestoreDocument: (String) -> Unit,
     onDeleteDocument: (String) -> Unit,
+    onRestoreTrashedFile: (String) -> Unit,
+    onPermanentlyDeleteTrashedFile: (String) -> Unit,
+    onEmptyTrash: () -> Unit,
     onSetVaultPin: (String, String) -> Unit,
     onRemoveVaultPin: () -> Unit,
     onSetDecoyPin: (String, String) -> Unit,
@@ -758,7 +778,7 @@ private fun UnlockedVaultScreen(
     var pendingRestoreTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var pendingFolderTarget by remember { mutableStateOf<VaultFileEntity?>(null) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
-    var showPinSecurityDialog by remember { mutableStateOf(false) }
+    var showLocalUserProfileDialog by remember { mutableStateOf(false) }
     var showBackupRestoreDialog by remember { mutableStateOf(false) }
     val filteredFiles = uiState.filteredFiles
     val availableFolders = uiState.availableFolders
@@ -766,7 +786,7 @@ private fun UnlockedVaultScreen(
 
     LaunchedEffect(uiState.openPinSettingsRequested) {
         if (uiState.openPinSettingsRequested) {
-            showPinSecurityDialog = true
+            showLocalUserProfileDialog = true
             onConsumePinSettingsRequest()
         }
     }
@@ -774,114 +794,56 @@ private fun UnlockedVaultScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background)
-            ) {
-                TopAppBar(
-                    title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            GoponBoxEmblem(
-                                badgeSize = 36.dp,
-                                emblemSize = 26.dp,
-                                shape = RoundedCornerShape(10.dp),
-                                contentDescription = "GoponBox Emblem"
-                            )
-                            Column {
-                                Text(
-                                    text = "গোপনবক্স",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${uiState.files.size} encrypted item${if (uiState.files.size == 1) "" else "s"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        IconButton(
-                            onClick = { showBackupRestoreDialog = true },
-                            enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Archive,
-                                contentDescription = "Backup & Restore (.gbox)",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        IconButton(onClick = { showPinSecurityDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Key,
-                                contentDescription = if (uiState.isPinConfigured) {
-                                    "Manage Vault PIN"
-                                } else {
-                                    "Set Vault PIN"
-                                },
-                                tint = if (uiState.isPinConfigured) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-                        IconButton(onClick = onLockClick) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "Lock Vault",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                    )
-                )
-
-                if (!uiState.isScreenProtectionEnabled && !uiState.isDecoySession) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .padding(bottom = 8.dp)
+            TopAppBar(
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = Amber400.copy(alpha = 0.16f),
-                            border = BorderStroke(
-                                width = 1.dp,
-                                color = Amber400.copy(alpha = 0.45f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.VisibilityOff,
-                                    contentDescription = null,
-                                    tint = Amber400,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Text(
-                                    text = "Screen Protection Off",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Amber400
-                                )
-                            }
-                        }
+                        GoponBoxEmblem(
+                            badgeSize = 36.dp,
+                            emblemSize = 26.dp,
+                            shape = RoundedCornerShape(10.dp),
+                            contentDescription = "GoponBox Emblem"
+                        )
+                        Text(
+                            text = "গোপনবক্স",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
-                }
-            }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { showBackupRestoreDialog = true },
+                        enabled = !uiState.isBackingUp && !uiState.isRestoringBackup
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Archive,
+                            contentDescription = "Backup & Restore (.gbox)",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = { showLocalUserProfileDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountCircle,
+                            contentDescription = "Local User Profile",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(onClick = onLockClick) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Lock Vault",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground
+                )
+            )
         },
         floatingActionButton = {
             val actionsEnabled = !uiState.isImporting &&
@@ -893,68 +855,62 @@ private fun UnlockedVaultScreen(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                ExtendedFloatingActionButton(
+                SmallFloatingActionButton(
                     onClick = {
                         if (actionsEnabled) {
                             onPrivateCameraClick()
                         }
                     },
+                    shape = CircleShape,
                     containerColor = Slate800,
-                    contentColor = Emerald400,
-                    icon = {
-                        Icon(imageVector = Icons.Rounded.PhotoCamera, contentDescription = null)
-                    },
-                    text = {
-                        Text(
-                            text = "Private Camera",
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                )
-                ExtendedFloatingActionButton(
+                    contentColor = Emerald400
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoCamera,
+                        contentDescription = "Private Camera"
+                    )
+                }
+                SmallFloatingActionButton(
                     onClick = {
                         if (actionsEnabled) {
                             onNewNoteClick()
                         }
                     },
+                    shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    icon = {
-                        Icon(imageVector = Icons.Rounded.EditNote, contentDescription = null)
-                    },
-                    text = {
-                        Text(
-                            text = "+ New Note",
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                )
-                ExtendedFloatingActionButton(
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.EditNote,
+                        contentDescription = "New Note"
+                    )
+                }
+                FloatingActionButton(
                     onClick = {
                         if (actionsEnabled) {
                             onImportClick()
                         }
                     },
+                    shape = CircleShape,
                     containerColor = Emerald500,
                     contentColor = Emerald950,
-                    icon = {
-                        if (uiState.isImporting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = Emerald950
-                            )
-                        } else {
-                            Icon(imageVector = Icons.Rounded.Add, contentDescription = null)
-                        }
-                    },
-                    text = {
-                        Text(
-                            text = if (uiState.isImporting) "Encrypting..." else "Import Document",
-                            fontWeight = FontWeight.SemiBold
+                    modifier = Modifier
+                        .size(52.dp)
+                        .semantics { contentDescription = "Import Document" }
+                ) {
+                    if (uiState.isImporting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = Emerald950
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Import Document"
                         )
                     }
-                )
+                }
             }
         }
     ) { innerPadding ->
@@ -1235,10 +1191,10 @@ private fun UnlockedVaultScreen(
     pendingDeleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { pendingDeleteTarget = null },
-            title = { Text("Delete encrypted document?") },
+            title = { Text("Move to Recycle Bin?") },
             text = {
                 Text(
-                    "\"${target.originalName}\" and its encrypted vault blob will be permanently deleted."
+                    "\"${target.originalName}\" will be moved to the 30-day encrypted Recycle Bin and permanently deleted after 30 days."
                 )
             },
             confirmButton = {
@@ -1248,7 +1204,7 @@ private fun UnlockedVaultScreen(
                         pendingDeleteTarget = null
                     }
                 ) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                    Text("Move to Bin", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
@@ -1259,8 +1215,8 @@ private fun UnlockedVaultScreen(
         )
     }
 
-    if (showPinSecurityDialog) {
-        VaultPinSecurityDialog(
+    if (showLocalUserProfileDialog) {
+        LocalUserProfileDialog(
             isUnlocked = uiState.isUnlocked,
             isDecoySession = uiState.isDecoySession,
             isPinConfigured = uiState.isPinConfigured,
@@ -1270,32 +1226,40 @@ private fun UnlockedVaultScreen(
             isCalculatorDisguiseEnabled = uiState.isCalculatorDisguiseEnabled,
             isIntruderSnapEnabled = uiState.isIntruderSnapEnabled,
             breakInLogs = uiState.breakInLogs,
-            onDismiss = { showPinSecurityDialog = false },
+            trashedFiles = uiState.trashedFiles,
+            onDismiss = { showLocalUserProfileDialog = false },
             onSavePin = { newPin, confirmPin ->
                 onSetVaultPin(newPin, confirmPin)
-                showPinSecurityDialog = false
             },
             onRemovePin = {
                 onRemoveVaultPin()
-                showPinSecurityDialog = false
             },
             onSaveDecoyPin = { decoyPin, confirmPin ->
                 onSetDecoyPin(decoyPin, confirmPin)
-                showPinSecurityDialog = false
             },
             onRemoveDecoyPin = {
                 onRemoveDecoyPin()
-                showPinSecurityDialog = false
             },
             onTogglePanicLock = onSetPanicLockEnabled,
             onToggleScreenProtection = onSetScreenProtectionEnabled,
             onToggleCalculatorDisguise = onSetCalculatorDisguiseEnabled,
             onToggleIntruderSnap = onSetIntruderSnapEnabled,
             onViewBreakInSnap = { fileId ->
-                showPinSecurityDialog = false
+                showLocalUserProfileDialog = false
                 onViewBreakInSnap(fileId)
             },
-            onClearBreakInLogs = onClearBreakInLogs
+            onClearBreakInLogs = onClearBreakInLogs,
+            onRestoreTrashedFile = onRestoreTrashedFile,
+            onPermanentlyDeleteTrashedFile = onPermanentlyDeleteTrashedFile,
+            onEmptyTrash = onEmptyTrash,
+            onOpenBackupDialog = {
+                showLocalUserProfileDialog = false
+                showBackupRestoreDialog = true
+            },
+            onSelectIntruderSnapsFolder = {
+                showLocalUserProfileDialog = false
+                onSelectFolder(VaultRepository.INTRUDER_SNAPS_FOLDER)
+            }
         )
     }
 
@@ -1574,7 +1538,7 @@ private fun BackupPassphraseImportDialog(
 }
 
 @Composable
-private fun VaultPinSecurityDialog(
+private fun LocalUserProfileDialog(
     isUnlocked: Boolean,
     isDecoySession: Boolean,
     isPinConfigured: Boolean,
@@ -1584,6 +1548,7 @@ private fun VaultPinSecurityDialog(
     isCalculatorDisguiseEnabled: Boolean,
     isIntruderSnapEnabled: Boolean,
     breakInLogs: List<BreakInLogEntity>,
+    trashedFiles: List<VaultFileEntity>,
     onDismiss: () -> Unit,
     onSavePin: (String, String) -> Unit,
     onRemovePin: () -> Unit,
@@ -1594,7 +1559,12 @@ private fun VaultPinSecurityDialog(
     onToggleCalculatorDisguise: (Boolean) -> Unit,
     onToggleIntruderSnap: (Boolean) -> Unit,
     onViewBreakInSnap: (String) -> Unit,
-    onClearBreakInLogs: () -> Unit
+    onClearBreakInLogs: () -> Unit,
+    onRestoreTrashedFile: (String) -> Unit,
+    onPermanentlyDeleteTrashedFile: (String) -> Unit,
+    onEmptyTrash: () -> Unit,
+    onOpenBackupDialog: () -> Unit,
+    onSelectIntruderSnapsFolder: () -> Unit
 ) {
     var newPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
@@ -1611,463 +1581,666 @@ private fun VaultPinSecurityDialog(
         onDismiss()
     }
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = clearAndDismiss,
-        title = {
-            Text(if (isPinConfigured) "Security & Vault PIN" else "Security Settings")
-        },
-        text = {
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(dialogWindow, isScreenProtectionEnabled) {
+            if (dialogWindow != null) {
+                if (isScreenProtectionEnabled) {
+                    dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp)
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                        Column {
                             Text(
-                                text = "Face-Down Panic Lock",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                                text = "Local User",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Immediately lock vault when device is placed face-down",
+                                text = "Hardware-Encrypted Local Vault",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Switch(
-                            checked = isPanicLockEnabled,
-                            onCheckedChange = onTogglePanicLock
+                    }
+                    IconButton(onClick = clearAndDismiss) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close Local User Profile"
                         )
                     }
                 }
 
-                if (isUnlocked && !isDecoySession) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Section 1 — Security & Vault PIN
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Slate950),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Screen Protection (FLAG_SECURE)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Block screenshots & recents previews unless presenting",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Switch(
-                                checked = isScreenProtectionEnabled,
-                                onCheckedChange = onToggleScreenProtection
+                            Text(
+                                text = "Security & Vault PIN",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
                             )
-                        }
-                    }
 
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Calculator Disguise",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
+                            ProfileToggleRow(
+                                title = "Face-Down Panic Lock",
+                                subtitle = "Immediately lock vault when device is placed face-down",
+                                checked = isPanicLockEnabled,
+                                onCheckedChange = onTogglePanicLock
+                            )
+
+                            if (isUnlocked && !isDecoySession) {
+                                ProfileToggleRow(
+                                    title = "Screen Protection (FLAG_SECURE)",
+                                    subtitle = "Block screenshots & recents previews unless presenting",
+                                    checked = isScreenProtectionEnabled,
+                                    onCheckedChange = onToggleScreenProtection
                                 )
-                                Text(
-                                    text = if (isPinConfigured) {
+
+                                ProfileToggleRow(
+                                    title = "Calculator Disguise",
+                                    subtitle = if (isPinConfigured) {
                                         "Camouflage launcher icon & lock screen as a working Calculator"
                                     } else {
                                         "Configure a Primary PIN below to enable Calculator Disguise"
                                     },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    checked = isCalculatorDisguiseEnabled,
+                                    enabled = isPinConfigured,
+                                    onCheckedChange = onToggleCalculatorDisguise
                                 )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Switch(
-                                checked = isCalculatorDisguiseEnabled,
-                                enabled = isPinConfigured,
-                                onCheckedChange = onToggleCalculatorDisguise
-                            )
-                        }
-                    }
 
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Intruder Selfie (3 Failed PINs)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                ProfileToggleRow(
+                                    title = "Intruder Selfie (3 Failed PINs)",
+                                    subtitle = "Silently encrypt front-camera photo after 3 wrong PINs",
+                                    checked = isIntruderSnapEnabled,
+                                    onCheckedChange = onToggleIntruderSnap
                                 )
-                                Text(
-                                    text = "Silently encrypt front-camera photo after 3 wrong PINs",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant
+                                ) {
+                                    Text(
+                                        text = if (isPinConfigured) {
+                                            "Primary PIN Active • PBKDF2 + Keystore AES-256-GCM"
+                                        } else {
+                                            "Optional 4–6 Digit Primary Vault PIN"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isPinConfigured) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = newPin,
+                                    onValueChange = { input ->
+                                        newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                        localError = null
+                                    },
+                                    label = { Text("Primary PIN (4–6 digits)") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    modifier = Modifier.fillMaxWidth()
                                 )
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Switch(
-                                checked = isIntruderSnapEnabled,
-                                onCheckedChange = onToggleIntruderSnap
-                            )
-                        }
-                    }
 
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = if (isPinConfigured) {
-                                "Primary PIN Active • PBKDF2 + Keystore AES-256-GCM"
-                            } else {
-                                "Optional 4–6 Digit Primary Vault PIN"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isPinConfigured) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
+                                OutlinedTextField(
+                                    value = confirmPin,
+                                    onValueChange = { input ->
+                                        confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                        localError = null
+                                    },
+                                    label = { Text("Confirm Primary PIN") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
 
-                    OutlinedTextField(
-                        value = newPin,
-                        onValueChange = { input ->
-                            newPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                            localError = null
-                        },
-                        label = { Text("Primary PIN (4–6 digits)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = confirmPin,
-                        onValueChange = { input ->
-                            confirmPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                            localError = null
-                        },
-                        label = { Text("Confirm Primary PIN") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = if (isDecoyPinConfigured) {
-                                "Decoy Vault PIN Active • Opens Isolated Decoy Space"
-                            } else {
-                                "Optional 4–6 Digit Decoy Vault PIN"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isDecoyPinConfigured) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-
-                    if (!isPinConfigured) {
-                        Text(
-                            text = "Set a primary Vault PIN above before enabling a Decoy PIN.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = decoyPin,
-                            onValueChange = { input ->
-                                decoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                                localError = null
-                            },
-                            label = { Text("Decoy PIN (4–6 digits)") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        OutlinedTextField(
-                            value = confirmDecoyPin,
-                            onValueChange = { input ->
-                                confirmDecoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
-                                localError = null
-                            },
-                            label = { Text("Confirm Decoy PIN") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    when {
-                                        decoyPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
-                                            localError = "Decoy PIN must be 4 to 6 digits."
-                                        decoyPin != confirmDecoyPin ->
-                                            localError = "Decoy PIN entries do not match."
-                                        else -> {
-                                            val pin = decoyPin
-                                            val confirm = confirmDecoyPin
-                                            decoyPin = ""
-                                            confirmDecoyPin = ""
-                                            localError = null
-                                            onSaveDecoyPin(pin, confirm)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            when {
+                                                newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                                    localError = "PIN must be 4 to 6 digits."
+                                                newPin != confirmPin ->
+                                                    localError = "PIN entries do not match."
+                                                else -> {
+                                                    val pin = newPin
+                                                    val confirm = confirmPin
+                                                    newPin = ""
+                                                    confirmPin = ""
+                                                    localError = null
+                                                    onSavePin(pin, confirm)
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text(if (isPinConfigured) "Update PIN" else "Save PIN")
+                                    }
+                                    if (isPinConfigured) {
+                                        TextButton(
+                                            onClick = {
+                                                newPin = ""
+                                                confirmPin = ""
+                                                decoyPin = ""
+                                                confirmDecoyPin = ""
+                                                localError = null
+                                                onRemovePin()
+                                            }
+                                        ) {
+                                            Text("Remove PIN", color = MaterialTheme.colorScheme.error)
                                         }
                                     }
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(if (isDecoyPinConfigured) "Update Decoy" else "Save Decoy PIN")
-                            }
-                            if (isDecoyPinConfigured) {
-                                TextButton(
-                                    onClick = {
-                                        decoyPin = ""
-                                        confirmDecoyPin = ""
-                                        localError = null
-                                        onRemoveDecoyPin()
-                                    }
-                                ) {
-                                    Text("Remove Decoy", color = MaterialTheme.colorScheme.error)
                                 }
-                            }
-                        }
-                    }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Break-In Audit Log (${breakInLogs.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (breakInLogs.isNotEmpty()) {
-                            TextButton(
-                                onClick = onClearBreakInLogs,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text("Clear Log", color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-
-                    if (breakInLogs.isEmpty()) {
-                        Text(
-                            text = "No failed PIN attempts recorded.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            breakInLogs.take(15).forEach { entry ->
-                                val stamp = remember(entry.timestamp) {
-                                    SimpleDateFormat("MMM d, yyyy • HH:mm:ss", Locale.getDefault())
-                                        .format(Date(entry.timestamp))
-                                }
                                 Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.fillMaxWidth()
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant
                                 ) {
+                                    Text(
+                                        text = if (isDecoyPinConfigured) {
+                                            "Decoy Vault PIN Active • Opens Isolated Decoy Space"
+                                        } else {
+                                            "Optional 4–6 Digit Decoy Vault PIN"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isDecoyPinConfigured) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+
+                                if (!isPinConfigured) {
+                                    Text(
+                                        text = "Set a primary Vault PIN above before enabling a Decoy PIN.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    OutlinedTextField(
+                                        value = decoyPin,
+                                        onValueChange = { input ->
+                                            decoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                            localError = null
+                                        },
+                                        label = { Text("Decoy PIN (4–6 digits)") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+
+                                    OutlinedTextField(
+                                        value = confirmDecoyPin,
+                                        onValueChange = { input ->
+                                            confirmDecoyPin = input.filter { it in '0'..'9' }.take(PinSecurityManager.MAX_PIN_LENGTH)
+                                            localError = null
+                                        },
+                                        label = { Text("Confirm Decoy PIN") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+
                                     Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Column(
+                                        OutlinedButton(
+                                            onClick = {
+                                                when {
+                                                    decoyPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
+                                                        localError = "Decoy PIN must be 4 to 6 digits."
+                                                    decoyPin != confirmDecoyPin ->
+                                                        localError = "Decoy PIN entries do not match."
+                                                    else -> {
+                                                        val pin = decoyPin
+                                                        val confirm = confirmDecoyPin
+                                                        decoyPin = ""
+                                                        confirmDecoyPin = ""
+                                                        localError = null
+                                                        onSaveDecoyPin(pin, confirm)
+                                                    }
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            shape = RoundedCornerShape(10.dp)
                                         ) {
-                                            Text(
-                                                text = stamp,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            Text(if (isDecoyPinConfigured) "Update Decoy" else "Save Decoy PIN")
+                                        }
+                                        if (isDecoyPinConfigured) {
+                                            TextButton(
+                                                onClick = {
+                                                    decoyPin = ""
+                                                    confirmDecoyPin = ""
+                                                    localError = null
+                                                    onRemoveDecoyPin()
+                                                }
                                             ) {
-                                                Text(
-                                                    text = "${entry.consecutiveFailures} failure${if (entry.consecutiveFailures == 1) "" else "s"}",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                                if (entry.triggeredLockout) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = Rose950
+                                                Text("Remove Decoy", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = "Vault security settings remain locked in this session.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            localError?.let { message ->
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+
+                    // Section 2 — Break-In Audit Log (Primary Vault only)
+                    if (isUnlocked && !isDecoySession) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Slate950),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Break-In Audit Log (${breakInLogs.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    if (breakInLogs.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = onClearBreakInLogs,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Clear Log", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+
+                                if (breakInLogs.isEmpty()) {
+                                    Text(
+                                        text = "No failed PIN attempts recorded.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    breakInLogs.take(15).forEach { entry ->
+                                        val stamp = remember(entry.timestamp) {
+                                            SimpleDateFormat("MMM d, yyyy • HH:mm:ss", Locale.getDefault())
+                                                .format(Date(entry.timestamp))
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = stamp,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                     ) {
                                                         Text(
-                                                            text = "LOCKOUT",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = Rose400,
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            text = "${entry.consecutiveFailures} failure${if (entry.consecutiveFailures == 1) "" else "s"}",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        if (entry.triggeredLockout) {
+                                                            Surface(
+                                                                shape = RoundedCornerShape(999.dp),
+                                                                color = Rose950
+                                                            ) {
+                                                                Text(
+                                                                    text = "LOCKOUT",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = Rose400,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                entry.vaultFileId?.let { snapFileId ->
+                                                    TextButton(
+                                                        onClick = { onViewBreakInSnap(snapFileId) },
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Text("View Snap", color = MaterialTheme.colorScheme.primary)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Section 3 — 30-Day Recycle Bin
+                    if (isUnlocked) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Slate950),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "30-Day Recycle Bin (${trashedFiles.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    if (trashedFiles.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = onEmptyTrash,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Empty Bin", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+
+                                if (trashedFiles.isEmpty()) {
+                                    Text(
+                                        text = "Recycle Bin is empty. Deleted items stay encrypted here for 30 days.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    trashedFiles.take(15).forEach { trashedItem ->
+                                        val daysLeft = VaultRepository.remainingTrashDays(
+                                            deletedAt = trashedItem.deletedAt ?: System.currentTimeMillis()
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = trashedItem.originalName,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = if (daysLeft <= 0) {
+                                                            "Expires today • ${formatReadableSize(trashedItem.fileSizeBytes)}"
+                                                        } else {
+                                                            "$daysLeft day${if (daysLeft == 1) "" else "s"} left • ${formatReadableSize(trashedItem.fileSizeBytes)}"
+                                                        },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    IconButton(
+                                                        onClick = { onRestoreTrashedFile(trashedItem.id) },
+                                                        modifier = Modifier.size(36.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.RestoreFromTrash,
+                                                            contentDescription = "Restore ${trashedItem.originalName}",
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(20.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = { onPermanentlyDeleteTrashedFile(trashedItem.id) },
+                                                        modifier = Modifier.size(36.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.DeleteForever,
+                                                            contentDescription = "Delete Forever ${trashedItem.originalName}",
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(20.dp)
                                                         )
                                                     }
                                                 }
                                             }
                                         }
-                                        entry.vaultFileId?.let { snapFileId ->
-                                            TextButton(
-                                                onClick = { onViewBreakInSnap(snapFileId) },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                                            ) {
-                                                Text("View Snap", color = MaterialTheme.colorScheme.primary)
-                                            }
-                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    Text(
-                        text = "Vault security settings remain locked in this session.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
 
-                localError?.let { message ->
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            if (isUnlocked && !isDecoySession) {
-                TextButton(
-                    onClick = {
-                        when {
-                            newPin.length !in PinSecurityManager.MIN_PIN_LENGTH..PinSecurityManager.MAX_PIN_LENGTH ->
-                                localError = "PIN must be 4 to 6 digits."
-                            newPin != confirmPin ->
-                                localError = "PIN entries do not match."
-                            else -> {
-                                val pin = newPin
-                                val confirm = confirmPin
-                                newPin = ""
-                                confirmPin = ""
-                                localError = null
-                                onSavePin(pin, confirm)
+                    // Section 4 — Vault Storage & Backup
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Slate950),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Vault Storage & Backup",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenBackupDialog,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Archive,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Backup / Restore (.gbox)")
+                                }
+                            }
+                            if (isUnlocked && !isDecoySession) {
+                                OutlinedButton(
+                                    onClick = onSelectIntruderSnapsFolder,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Open \"${VaultRepository.INTRUDER_SNAPS_FOLDER}\" Folder")
+                                }
                             }
                         }
                     }
-                ) {
-                    Text(
-                        text = if (isPinConfigured) "Update PIN" else "Save PIN",
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (isUnlocked && !isDecoySession && isPinConfigured) {
-                    TextButton(
-                        onClick = {
-                            newPin = ""
-                            confirmPin = ""
-                            decoyPin = ""
-                            confirmDecoyPin = ""
-                            localError = null
-                            onRemovePin()
-                        }
-                    ) {
-                        Text("Remove PIN", color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                TextButton(onClick = clearAndDismiss) {
-                    Text(if (isUnlocked && !isDecoySession) "Cancel" else "Done")
                 }
             }
         }
-    )
+    }
+}
+
+@Composable
+private fun ProfileToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Switch(
+                checked = checked,
+                enabled = enabled,
+                onCheckedChange = onCheckedChange
+            )
+        }
+    }
 }
 
 @Composable
